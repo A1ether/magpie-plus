@@ -198,7 +198,7 @@ function pmLot(hit, th, now, end, basis) {
   body.append(el("span", "pm-lot-label", hit.lotLabel || hit.displayName || hit.provider || "–"));
   const meta = [];
   if (hit.displayName) meta.push(hit.displayName);
-  meta.push(hit.expiresAt ? t("expires {date}", { date: pmWhen(hit.expiresAt) }) : t("never expires"));
+  meta.push(hit.expiresAt ? t("expires {date}", { date: pmWhen(hit.expiresAt) }) : t("does not expire"));
   body.append(el("span", "pm-lot-meta", meta.join(" · ")));
   body.append(pmLotBar(hit, now, end));
   const cap = pmLotCaption(hit, now, end, basis);

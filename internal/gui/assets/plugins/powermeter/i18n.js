@@ -22,7 +22,7 @@ magpie.strings({
     "Nothing is expiring": "暂无即将到期的批次",
     "No balance data": "无余额数据",
     "expires {date}": "{date} 到期",
-    "never expires": "不过期",
+    "does not expire": "不过期",
     "No providers configured": "尚未配置平台",
 
     // the timeline: when each lot runs out (to the minute) and how much of
@@ -87,7 +87,7 @@ magpie.strings({
     "Nothing is expiring": "尚無即將到期的批次",
     "No balance data": "無餘額資料",
     "expires {date}": "{date} 到期",
-    "never expires": "不會過期",
+    "does not expire": "不會過期",
     "No providers configured": "尚未設定平台",
 
     "{n} minutes left": "還有 {n} 分鐘",
@@ -146,7 +146,7 @@ magpie.strings({
     "Nothing is expiring": "期限が近いものはありません",
     "No balance data": "残高データなし",
     "expires {date}": "{date} に期限切れ",
-    "never expires": "期限なし",
+    "does not expire": "期限なし",
     "No providers configured": "プロバイダーが設定されていません",
 
     "{n} minutes left": "あと {n} 分",
@@ -205,7 +205,7 @@ magpie.strings({
     "Nothing is expiring": "Nichts läuft ab",
     "No balance data": "Keine Guthabendaten",
     "expires {date}": "läuft am {date} ab",
-    "never expires": "läuft nie ab",
+    "does not expire": "läuft nie ab",
     "No providers configured": "Keine Anbieter eingerichtet",
 
     "{n} minutes left": "noch {n} Min.",
