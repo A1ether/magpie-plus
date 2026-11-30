@@ -23,10 +23,11 @@ import (
 // those it does, in Smart's order (a provider it doesn't cover, a new
 // account whose batches haven't been read, or the sidecar off, all leave
 // the pool as Smart would route it); one all but used up goes after those
-// that can answer; and alike seats keep the order Smart gave them, which
-// also keeps a vendor's prompt cache warm. Learning seats come first among
-// the unknown ones, as in Smart: a seat kept behind them would never
-// answer and never be known.
+// that can answer (seatTier: a seat set to spend its credits first, or on
+// a plugin's trial credits, can); and alike seats keep the order Smart
+// gave them, which also keeps a vendor's prompt cache warm. Learning seats
+// come first among the unknown ones, as in Smart: a seat kept behind them
+// would never answer and never be known.
 var ExpiryFirst = Strategy{ByExpiry: true, Order: func(_ string, seats []Seat) []int {
 	smart := Smart.Order("", seats)
 	rank := make([]int, len(seats))
@@ -37,7 +38,7 @@ var ExpiryFirst = Strategy{ByExpiry: true, Order: func(_ string, seats []Seat) [
 	sort.SliceStable(idx, func(a, b int) bool {
 		ia, ib := idx[a], idx[b]
 		sa, sb := seats[ia], seats[ib]
-		ta, tb := tier(sa.Used), tier(sb.Used)
+		ta, tb := seatTier(sa), seatTier(sb)
 		if (ta == 2) != (tb == 2) {
 			return tb == 2 // all but used up waits, whatever it expires
 		}

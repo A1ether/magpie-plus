@@ -81,6 +81,18 @@ func TestExpiryFirstSpendsSoonestFirst(t *testing.T) {
 			},
 			want: []int{1, 0},
 		},
+		{
+			// one set to spend its credits first, or on a plugin's trial
+			// credits, can answer past its window (seatTier): its batch
+			// still orders it, rather than being sent last as spent
+			name: "credits that can answer still go by their batch",
+			seats: []Seat{
+				{Key: "a", Known: true, Used: 100, Credits: true, First: true, Expires: at(10 * time.Minute)},
+				{Key: "b", Known: true, Used: 10, Expires: at(10 * 24 * time.Hour)},
+				{Key: "c", Known: true, Used: 100, Trial: true, Expires: at(2 * 24 * time.Hour)},
+			},
+			want: []int{0, 2, 1},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
