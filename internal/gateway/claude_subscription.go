@@ -78,15 +78,16 @@ import (
 )
 
 type subscriptionBridge struct {
-	mu       sync.Mutex
-	runs     map[string]*subscriptionRun // callback token → run
-	calls    map[string]*subscriptionRun // tool_use id → run
-	idle     map[string]*subscriptionRun // conversation so far (turnKey) → run
-	shelf    map[string]*savedSession    // conversation so far (turnKey) → its saved session
-	resuming map[*savedSession]bool      // taken off the shelf, not yet owned by a run
-	baseURL  string
-	sweep    sync.Once
-	swept    sync.Map // Claude Code's project folders sweepSessions went through
+	mu          sync.Mutex
+	runs        map[string]*subscriptionRun // callback token → run
+	calls       map[string]*subscriptionRun // tool_use id → run
+	idle        map[string]*subscriptionRun // conversation so far (turnKey) → run
+	shelf       map[string]*savedSession    // conversation so far (turnKey) → its saved session
+	resuming    map[*savedSession]bool      // taken off the shelf, not yet owned by a run
+	cancelTurns map[*cancelTurn]struct{}    // requests whose cancellation can leave a saved session
+	baseURL     string
+	sweep       sync.Once
+	swept       sync.Map // Claude Code's project folders sweepSessions went through
 	// lost is why each run that had a conversation ended, by that
 	// conversation (convKey), and lostCalls by the tool calls it waited
 	// on or was last handed results for, for the log of a request that
@@ -242,6 +243,13 @@ type subscriptionRun struct {
 	cacheTail   string
 	cachePrefix cachePrefix
 	timer       *time.Timer
+	// unpasted: it is claude -p because the interactive mode didn't take a
+	// message of its conversation (unpastedCode, set as it starts). Its
+	// conversation's next turns, and the side questions between them, go
+	// on in it as -p for as long as it runs (keepsPrint): switching each
+	// to a new interactive run told the whole conversation wrote all of it
+	// to the cache again (#7556, lshen1120)
+	unpasted bool
 
 	// Claude Code's input, kept open for the next turn; owner is the account
 	// it runs as (owned, named once in its life when it started unnamed:
@@ -1046,6 +1054,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		go func() {
 			sweepBridgeProjects(claudeConfigDir(), os.TempDir())
 			sweepBridgeTemps(os.TempDir())
+			b.sweepRunSessions(claudeConfigDir())
 		}()
 	})
 	tmp, err := os.MkdirTemp("", "magpie-claude-")
@@ -1135,10 +1144,8 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		sessions = claudeSessions(configDir, work)
 		args = slices.DeleteFunc(args, func(a string) bool { return a == "--no-session-persistence" })
 		// a caller's folder keeps its own sessions beside the runs': only
-		// magpie's own folder is swept, a run's session removed by its id
-		if !client {
-			b.sweepSessions(sessions)
-		}
+		// the runs' are swept there, known by their ids (bridgesid)
+		b.sweepSessions(sessions, client)
 	}
 	// kept is the session from was, for startTrusted to go on with in
 	// magpie's folder when Claude Code asks about the caller's
@@ -1402,6 +1409,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	run.lean = req.leanPrompt
 	run.appended = req.appendPrompt
 	run.tui = tui
+	run.unpasted = !tui && code == unpastedCode
 	run.cachePrefix = prefix
 	if tui {
 		run.safeguards = bytes.Clone(req.Safeguards)
@@ -1497,7 +1505,14 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		// unless the run is shelved in turn; a branch's is the copy cut
 		// for it
 		from.taken()
+		key, since := nextTurn(req, owner)
+		// A tool branch may start partway through the turn. Its initial
+		// file length is a checkpoint only for the suffix it actually serves.
+		if req.replayed || len(since) != len(from.since) {
+			key = ""
+		}
 		run.mu.Lock()
+		run.backKey = key
 		run.sessionID, run.fromLen = from.session, fromLen
 		run.fromKey = from.key
 		run.mu.Unlock()
@@ -1963,6 +1978,13 @@ func claudeNotTUIWhy(req *Request, binary claudeCLI) string {
 	return "the interactive mode can't run here"
 }
 
+// claudeTUIErrLead begins every claudeTUIErr message: a local refusal or
+// startup failure of Claude Code's interactive mode, never an upstream
+// quota, credit, or rate-limit refusal even when the quoted TUI screen
+// mentions a usage limit (e.g. Claude Code's cold-resume dialog naming
+// the 5-hour usage limit).
+const claudeTUIErrLead = "Claude Code's interactive mode, on in Settings"
+
 // claudeTUIErr is the error a request gets that Claude Code's interactive
 // mode can't take, or didn't start for: it never falls back to -p, which
 // the plan counts as another client's request and which starts without
@@ -1971,7 +1993,7 @@ func claudeTUIErr(why string) error {
 	// the settings come first: "Models" close before the error's
 	// "invalid_request_error" read as a model the account doesn't serve
 	// (provider.ModelUnserved), and the next account was asked
-	return fmt.Errorf("Claude Code's interactive mode, on in Settings › Models › Replies, can't answer this request (%s), and magpie never runs it as claude -p instead; turned off there, every request runs as -p", why)
+	return fmt.Errorf(claudeTUIErrLead+" › Models › Replies, can't answer this request (%s), and magpie never runs it as claude -p instead; turned off there, every request runs as -p", why)
 }
 
 // tuiRefusal is a request the interactive mode refuses for what it asks,
@@ -1991,7 +2013,19 @@ func (r *subscriptionRun) cliControl(request map[string]any) error {
 
 // cliControlWithin is cliControl, answered within wait, while ctx lasts.
 func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[string]any, wait time.Duration) error {
-	id := randomToken()
+	reply, err := r.control(ctx, randomToken(), request, wait)
+	if err != nil {
+		return err
+	}
+	if reply.Subtype != "success" {
+		return fmt.Errorf("Claude settings: %s", reply.Error)
+	}
+	return nil
+}
+
+// control asks request of Claude Code, as id, and is its answer, within
+// wait while ctx lasts.
+func (r *subscriptionRun) control(ctx context.Context, id string, request map[string]any, wait time.Duration) (controlReply, error) {
 	ch := make(chan controlReply, 1)
 	// one that ended says how, and the last it wrote to stderr: "Claude
 	// Code ended" alone left the user nothing to act on
@@ -1999,7 +2033,7 @@ func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[stri
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return r.endedBefore(what)
+		return controlReply{}, r.endedBefore(what)
 	}
 	if r.controls == nil {
 		r.controls = map[string]chan controlReply{}
@@ -2013,23 +2047,20 @@ func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[stri
 	}()
 	line, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": id, "request": request})
 	if err := r.tell(line); err != nil {
-		return err
+		return controlReply{}, err
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case reply, ok := <-ch:
 		if !ok {
-			return r.endedBefore(what)
+			return controlReply{}, r.endedBefore(what)
 		}
-		if reply.Subtype != "success" {
-			return fmt.Errorf("Claude settings: %s", reply.Error)
-		}
-		return nil
+		return reply, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return controlReply{}, ctx.Err()
 	case <-t.C:
-		return &controlUnanswered{fmt.Sprintf("%s in %s", what, wait)}
+		return controlReply{}, &controlUnanswered{fmt.Sprintf("%s in %s", what, wait)}
 	}
 }
 
@@ -2104,10 +2135,16 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		return nil, nil
 	}
 	if !run.tui && wantTUI(req) {
-		// a -p run from before the interactive mode was turned on goes
-		// on with no turn more
-		run.abortFor("Claude Code's interactive mode is on, and this run is -p")
-		return nil, nil
+		if !run.keepsPrint() {
+			// a -p run from before the interactive mode was turned on goes
+			// on with no turn more
+			run.abortFor("Claude Code's interactive mode is on, and this run is -p")
+			return nil, nil
+		}
+		// a -p run started for a message the interactive mode didn't
+		// take goes on with its conversation's turns, its cache read
+		asUnpasted(req)
+		log.Printf("claude: the conversation's next turn goes on in its claude -p run, started for a message the interactive mode didn't take")
 	}
 	req.clientCache.selected(false)
 	if run.tui && back != "" && urlImages(since) == 0 {
@@ -3368,7 +3405,7 @@ func cutReply(dirs []string, sid, uuid, msg string) (string, error) {
 	}
 	mark := []byte(`"uuid":"` + uuid + `"`)
 	return cutSessionWhere(dirs, sid, "reply "+msg, func(b []byte, last bool) int {
-		if end := cutAfterReply(b, msg); end > 0 {
+		if end := cutAfterReply(b, msg, false); end > 0 {
 			return end
 		}
 		if !last || uuid == "" {
@@ -3380,7 +3417,7 @@ func cutReply(dirs []string, sid, uuid, msg string) (string, error) {
 
 // cutAfterReply is where in a session's lines b the last whole assistant
 // line of message msg ends, -1 when none is there.
-func cutAfterReply(b []byte, msg string) int {
+func cutAfterReply(b []byte, msg string, completed bool) int {
 	mark := []byte(`"id":"` + msg + `"`)
 	end := -1
 	for at := 0; at < len(b); {
@@ -3397,10 +3434,11 @@ func cutAfterReply(b []byte, msg string) int {
 			Type        string `json:"type"`
 			IsSidechain bool   `json:"isSidechain"`
 			Message     struct {
-				ID string `json:"id"`
+				ID   string `json:"id"`
+				Stop string `json:"stop_reason"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(line, &l) == nil && l.Type == "assistant" && !l.IsSidechain && l.Message.ID == msg {
+		if json.Unmarshal(line, &l) == nil && l.Type == "assistant" && !l.IsSidechain && l.Message.ID == msg && (!completed || l.Message.Stop == "end_turn") {
 			end = at
 		}
 	}
@@ -3640,45 +3678,81 @@ func untouchedFor(path string, age time.Duration) bool {
 // folders, the sessions a gateway that stopped or crashed left there:
 // those untouched for longer than one would be kept. Another gateway on
 // the same account (a dev build) works in the same folder; its sessions
-// are newer.
-func (b *subscriptionBridge) sweepSessions(dirs []string) {
+// are newer. In a caller's folder (runsOnly) the user's own Claude Code
+// saves its sessions too, so only the runs' go, known by their ids
+// (bridgesid): left there, each was listed in the user's `claude
+// --resume` beside their own (YZSR on Discord: 12 of a folder's 14).
+func (b *subscriptionBridge) sweepSessions(dirs []string, runsOnly bool) {
 	for _, dir := range dirs {
 		if _, done := b.swept.LoadOrStore(dir, true); done {
 			continue
 		}
 		go func() {
 			kept, known := b.keptSessions()
-			if !known {
-				return
-			}
-			entries, _ := os.ReadDir(dir)
-			for _, e := range entries {
-				sid, ok := strings.CutSuffix(e.Name(), ".jsonl")
-				if !ok || e.IsDir() || kept[filepath.Join(dir, e.Name())] {
-					continue
-				}
-				if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > idleLongest+time.Minute {
-					removeSession([]string{dir}, sid)
-				}
-			}
-			tmp := claudeTempDir(dir)
-			if tmp == "" {
-				return
-			}
-			entries, _ = os.ReadDir(tmp)
-			for _, e := range entries {
-				sid := e.Name()
-				if !e.IsDir() || strings.HasPrefix(sid, ".") {
-					continue
-				}
-				if _, err := os.Stat(filepath.Join(dir, sid+".jsonl")); err == nil {
-					continue
-				}
-				if untouchedFor(filepath.Join(tmp, sid), tempLongest) {
-					_ = os.RemoveAll(filepath.Join(tmp, sid))
-				}
+			if known {
+				sweepSessionDir(dir, kept, runsOnly)
 			}
 		}()
+	}
+}
+
+// sweepRunSessions sweeps the runs' sessions from every project of
+// Claude Code's folder configDir, once a gateway: a caller's folder no
+// run goes to again keeps what a stopped gateway left there otherwise.
+// Only the runs' are touched (runsOnly), and the folders sweepSessions
+// went through are left to it.
+func (b *subscriptionBridge) sweepRunSessions(configDir string) {
+	root := filepath.Join(configDir, "projects")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	kept, known := b.keptSessions()
+	if !known {
+		return
+	}
+	for _, e := range entries {
+		dir := filepath.Join(root, e.Name())
+		if !e.IsDir() {
+			continue
+		}
+		if _, done := b.swept.Load(dir); done {
+			continue
+		}
+		sweepSessionDir(dir, kept, true)
+	}
+}
+
+// sweepSessionDir removes from project folder dir the sessions untouched
+// for longer than one is kept, and the temp files of those gone, but for
+// those in kept; with runsOnly, only the runs' sessions (bridgesid.Is).
+func sweepSessionDir(dir string, kept map[string]bool, runsOnly bool) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		sid, ok := strings.CutSuffix(e.Name(), ".jsonl")
+		if !ok || e.IsDir() || kept[filepath.Join(dir, e.Name())] || runsOnly && !bridgesid.Is(sid) {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > idleLongest+time.Minute {
+			removeSession([]string{dir}, sid)
+		}
+	}
+	tmp := claudeTempDir(dir)
+	if tmp == "" {
+		return
+	}
+	entries, _ = os.ReadDir(tmp)
+	for _, e := range entries {
+		sid := e.Name()
+		if !e.IsDir() || strings.HasPrefix(sid, ".") || runsOnly && !bridgesid.Is(sid) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, sid+".jsonl")); err == nil {
+			continue
+		}
+		if untouchedFor(filepath.Join(tmp, sid), tempLongest) {
+			_ = os.RemoveAll(filepath.Join(tmp, sid))
+		}
 	}
 }
 
@@ -3693,6 +3767,9 @@ type controlReply struct {
 	Error     string `json:"error"`
 	Response  struct {
 		Rewound bool `json:"rewound"`
+		// the interactive mode's screen, row by row, answering a look at
+		// it (claudetui.ScreenRequest)
+		Rows []string `json:"rows"`
 	} `json:"response"`
 }
 
@@ -3791,6 +3868,14 @@ func (r *subscriptionRun) rewind(turn string) error {
 	case <-t.C:
 		return errors.New("Claude Code did not answer in " + rewindLongest.String())
 	}
+}
+
+// looked says a control_response answers a look at the screen (screen).
+func looked(raw json.RawMessage) bool {
+	var reply struct {
+		RequestID string `json:"request_id"`
+	}
+	return json.Unmarshal(raw, &reply) == nil && strings.HasPrefix(reply.RequestID, screenPrefix)
 }
 
 // answered hands a control_response to the request waiting on it.
@@ -4346,12 +4431,13 @@ var claudeToolWaitVars = []string{"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0", "CLAUD
 type lockedWriter struct{ run *subscriptionRun }
 
 func (w *lockedWriter) Write(p []byte) (int, error) {
-	// the interactive mode's helper says on its own line why it ended
-	// (claudetui.Run)
+	// the interactive mode's helper says on its own line why it ended,
+	// then Claude Code's screen row by row (claudetui.Run): the user's
+	// folders and secrets taken out (logSafe), as a one-off run's are
 	if bodyHas(p, "claude-tui: ") {
 		for _, l := range strings.Split(string(p), "\n") {
 			if why, ok := strings.CutPrefix(l, "claude-tui: "); ok {
-				log.Printf("claude: %s", why)
+				log.Printf("claude: %s", logSafe(why))
 			}
 		}
 	}
@@ -4812,6 +4898,12 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			} `json:"event"`
 		}
 		if json.Unmarshal(b, &envelope) != nil {
+			return
+		}
+		if envelope.Type == "control_response" && looked(envelope.Response) {
+			// a look at the screen (screen) comes at any time, and is
+			// no message's end: one told in whole messages goes on
+			r.answered(envelope.Response)
 			return
 		}
 		var whole struct {
@@ -7500,7 +7592,7 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, from 
 func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []byte) (req *Request, err error) {
 	// Claude Code's advisor, run by magpie: the run's agent has no server
 	// tools (advisor_serve.go)
-	advised := name == "Claude Code" && advisedInBridge(from, body)
+	advised := name == "Claude Code" && advisedInBridge(r, from, body)
 	parse := parse
 	if advised {
 		parse = func(from provider.Protocol, body []byte) (*Request, error) {
@@ -7528,6 +7620,9 @@ func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []
 		}
 	} else {
 		req, err = parse(from, body)
+	}
+	if err == nil && req.Advisor != "" {
+		req.Advisor = advisorNamed(r, req.Advisor)
 	}
 	return req, err
 }
@@ -7597,10 +7692,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// Windows 10 LTSC, every image turn a 502 the client asked again)
 	if name == "Claude Code" && claudeTUIOn() && !req.tuiRefused &&
 		(redo == unpastedCode || countImages(req.Messages) > 0 && s.subscription.imagesUnpasted()) {
-		req.unpasted = true
-		if req.clientCache != nil {
-			req.clientCache.print = true
-		}
+		asUnpasted(req)
 	}
 	if name == "Claude Code" && claudeTUIOn() && !req.tuiRefused && !req.unpasted && keptByPrint(req) {
 		// the classifier's marks keep more than its fresh interactive
@@ -7637,6 +7729,19 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		req.Tools = append(slices.Clone(req.Tools), advisorToolDef())
 	}
 
+	// Register before claiming a run or sending this turn. A replacement
+	// can arrive as soon as the client disconnects, even during start.
+	var checkpoint *cancelTurn
+	if name == "Claude Code" && req.clientCache == nil {
+		key, _ := nextTurn(req, owner)
+		checkpoint, err = s.subscription.watchCancel(r.Context(), key)
+		if err != nil {
+			return 499, err.Error()
+		}
+	}
+	// Early returns release the registration. After the run starts the
+	// cancellation callback owns it until the cut and rewind are finished.
+	defer func() { s.subscription.finishCancel(checkpoint) }()
 	run, results, how := s.subscription.match(req)
 	// Another request has the run's calls answered, or is answering them,
 	// or the run ended. Claude Code's fork sub-agents each start from their
@@ -7654,9 +7759,6 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if run != nil && run.lean != req.leanPrompt {
 		run, how = nil, "system prompt mode changed"
 	}
-	if run != nil && !run.claimResume() {
-		run, how = nil, answeredElsewhere
-	}
 	// Tool-call IDs find the process that made them, independently of the
 	// account routing selected. Continuing a different owner's process would
 	// spend its quota and report its reply or limit against the chosen account.
@@ -7664,10 +7766,26 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// the exception: its run's Claude Code puts the account's profile in
 	// Claude Code's config, so its tool results come back on the same
 	// sign-in named by its email, and the run goes on under that name.
-	if run != nil && run.owned() != owner && !run.takeNamedOwner(owner) {
+	if run != nil {
 		was := run.owned()
-		run.abort()
-		run, how = nil, accountChanged+": the run was on "+ownerSaid(was)+", this request goes to "+ownerSaid(owner)
+		switch {
+		case was != owner && !run.takeNamedOwner(owner):
+			// The run is not claimed for another account's request: a
+			// fork sub-agent routed to another account answers its lead's
+			// calls too, and the lead's own results still come on the
+			// run's account. Ending the run here ended the lead's turn
+			// mid-way, and its results were told whole to a new run
+			// (recih, #7852); it goes on waiting, as it does for a fork on
+			// its own account. The same login moved between Claude Code's
+			// home and a saved one is the run's own caller, whose old
+			// process (in a home that now reads another sign-in) is let go.
+			if strings.TrimSuffix(was, "\x00"+ownHome) == strings.TrimSuffix(owner, "\x00"+ownHome) && run.claimResume() {
+				run.abort()
+			}
+			run, how = nil, accountChanged+": the run was on "+ownerSaid(was)+", this request goes to "+ownerSaid(owner)
+		case !run.claimResume():
+			run, how = nil, answeredElsewhere
+		}
 	}
 	// the request's conversation was rewritten since the run's last reply —
 	// the client's own, as Pi does compacting it mid-turn, or another
@@ -7800,16 +7918,27 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// A turn resumed in a run kept for it is taken back instead, the run
 	// left waiting where it was before it (letGo, #780); the reply's end,
 	// which comes of that, leaves the run to it.
-	var letting atomic.Bool
-	gone := context.AfterFunc(r.Context(), func() {
-		letting.Store(true)
+	active := checkpoint
+	checkpoint = nil
+	stopCancel := context.AfterFunc(r.Context(), func() {
 		// said in the log, as the routing trace says it with a 499 (#751)
 		log.Printf("%s run on %s stopped: the client went away %s into the reply", name, model, time.Since(began).Round(time.Millisecond))
+		if active != nil {
+			s.subscription.keepBeforeTurn(run, req, owner, "", active.key)
+		}
 		run.letGo()
+		s.subscription.finishCancel(active)
 	})
+	gone := func() bool {
+		if !stopCancel() {
+			return false
+		}
+		s.subscription.finishCancel(active)
+		return true
+	}
 	defer gone()
 	abort := func(code int, msg string) {
-		if letting.Load() {
+		if r.Context().Err() != nil {
 			return
 		}
 		if code == http.StatusTooManyRequests && name == "Claude Code" {
@@ -7896,6 +8025,11 @@ func bridgeFailed(name, msg string, status int) (int, string) {
 	switch {
 	case status >= 400:
 		return status, msg
+	case strings.Contains(msg, claudeTUIErrLead):
+		// magpie's own TUI refusal/startup error: words quoted from the
+		// screen (e.g. a resume dialog's "5-hour usage limit") must not
+		// turn it into a 429 quota error or 403/400 refusal
+		return 502, msg
 	case quotaSaid(msg):
 		return 429, msg
 	case name == "Claude Code" && claudeOffWords.MatchString(msg):
@@ -8010,6 +8144,21 @@ func redoable(r *http.Request, name string, req *Request, code int, msg string) 
 // (claudetui.Unpastable).
 func unpastedSaid(name, msg string) bool {
 	return name == "Claude Code" && strings.Contains(msg, claudetui.Unpastable)
+}
+
+// asUnpasted makes req's run claude -p for a message the interactive mode
+// didn't take (unpastedCode).
+func asUnpasted(req *Request) {
+	req.unpasted = true
+	if req.clientCache != nil {
+		req.clientCache.print = true
+	}
+}
+
+// keepsPrint is whether the run is claude -p for a message the interactive
+// mode didn't take, and so goes on with its conversation's turns as -p.
+func (r *subscriptionRun) keepsPrint() bool {
+	return !r.tui && r.unpasted
 }
 
 // unpastedCode is claudePrint's code for a run that is claude -p because
@@ -8242,6 +8391,9 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 				return
 			case KError:
 				failed = ev.Text
+				// A keepalive may already have sent the 200. Carry the
+				// retryable status in the error's text as streamError does.
+				ev.Text = saysPassing(ev.Status, ev.Text)
 			case KStart, KUsage:
 				usage.add(ev.Usage)
 				usage.add(Usage{Served: ev.Model, RequestID: ev.RequestID})

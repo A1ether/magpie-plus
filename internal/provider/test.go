@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/probelog"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Result is what a probe of one endpoint came back with.
@@ -478,9 +479,17 @@ func connecting(ctx context.Context) (_ context.Context, stop func()) {
 // drawsOnImages is whether model is asked on p's images API, as the
 // gateway draws with it there: chat would be turned away, or answered in
 // no shape a chat test knows. OpenRouter's image-only models use its /images
-// endpoint; its chat image models still use chat completions.
+// endpoint; its chat image models still use chat completions. Copilot's
+// image models are the ones its own list says draw, as the gateway picks
+// them.
 func (p Provider) drawsOnImages(model string) bool {
-	return p.Account == nil && p.Chat != "" && catalog.ImagesAPI(model)
+	if p.Chat == "" {
+		return false
+	}
+	if p.Account != nil {
+		return p.Account.Agent == "copilot" && slices.ContainsFunc(catalog.LiveDrawers(p.ID), func(m catalog.Model) bool { return m.ID == model })
+	}
+	return catalog.ImagesAPI(model)
 }
 
 // chatGPTDraws is whether model is one of the GPT Image family a ChatGPT
@@ -566,12 +575,12 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		// the account the user picked to test (TestOn)
 		var found bool
 		if acct, found = p.accountNamed(ref); !found {
-			return Result{Model: model, Error: fmt.Sprintf("no account %q that's on", ref)}
+			return Result{Model: model, Error: fmt.Sprintf("no account %q", ref)}
 		}
 	} else if ref != "" {
 		var found bool
 		if p, found = p.keyNamed(ref); !found {
-			return Result{Model: model, Error: "no such key that's on"}
+			return Result{Model: model, Error: "no such key"}
 		}
 		acct = p
 	} else {
@@ -641,7 +650,7 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		// by is not one magpie sends them as
 		url, body := tinyDrawing(q, model)
 		r := probe(ctx, q, proto, url, []byte(body), model, drawWait)
-		if !r.OK && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
+		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
 			url, body := tiny(q, proto, model)
 			ctx, b := q.tested(ctx, url, body)
 			if c := probe(ctx, q, proto, url, b, model, testWait); c.OK {
@@ -815,8 +824,9 @@ func (p Provider) zenPublic() bool {
 // zenPublicNone is why Zen's public key has nothing to test.
 const zenPublicNone = "no free model of OpenCode Zen is listed for this API: the public key reaches only the free ones (refresh the model list, or add a Zen key for the rest)"
 
-// testModel is the model a probe of proto's endpoint asks for: the first
-// exposed one q's key sees, else the first it sees at all — preferring a
+// testModel is the model a probe of proto's endpoint asks for: the
+// cheapest exposed one q's key sees (byProbeCost), else the cheapest it
+// sees at all — preferring a
 // Claude model on the Anthropic endpoint, and one that chats to one that
 // draws on an images API. On OpenCode's gateway a model models.dev names
 // no API for is served on chat alone, so no other endpoint is tried with
@@ -833,11 +843,13 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 	}
 	public := q.zenPublic()
 	off := disabledNow() // a model the user disabled is never asked (#1867)
+	// each pool cheapest first (byProbeCost): the list's order put a
+	// relay's Claude Opus first, and every endpoint's test asked it
 	var pools [][]catalog.Model
 	if ms := p.Exposed(); len(ms) > 0 {
-		pools = append(pools, ms)
+		pools = append(pools, p.byProbeCost(ms))
 	}
-	pools = append(pools, p.Available())
+	pools = append(pools, p.byProbeCost(p.Available()))
 	for _, want := range []func(string) bool{
 		func(id string) bool {
 			if p.drawsOnImages(id) {
@@ -877,6 +889,59 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 		}
 	}
 	return ""
+}
+
+// probeTokens are about what a probe (tiny) costs: a short prompt with
+// the endpoint's wrapping, and max_tokens 16 out.
+const probeIn, probeOut = 100, 16
+
+// byProbeCost is ms, a copy, cheapest first for a probe: the models that
+// cost nothing (the vendor's word, costsNothing; a name or $0 price that
+// says free, ListsFree; the user's CountFree), then those priced, by what
+// a probe costs at the user's price, else the list price, then those with
+// no price, in the list's order within each. A probe is the user pressing
+// Test or Detect, and it must not spend their credit on the costliest
+// model a relay lists first (Huarin_Ou on X: OpenKodo's Test asked
+// claude-opus-5-5 on every endpoint, beside a free DeepSeek model, and
+// the relay billed it). A preference for a kind of model (Claude on the
+// Anthropic endpoint) still goes first; this orders each kind's models.
+func (p Provider) byProbeCost(ms []catalog.Model) []catalog.Model {
+	out := slices.Clone(ms)
+	if len(out) < 2 {
+		return out
+	}
+	s := settings.Load()
+	r := p.Pricer()
+	type rank struct {
+		tier int // 0 free, 1 priced, 2 unpriced
+		cost float64
+	}
+	ranks := make(map[string]rank, len(out))
+	for _, m := range out {
+		if _, ok := ranks[m.ID]; ok {
+			continue
+		}
+		rk := rank{tier: 2}
+		switch {
+		case p.CountFree || p.costsNothing(m) || r.ListsFree(s, m):
+			rk = rank{tier: 0}
+		default:
+			if up, ok := userPrice(s, p, m.ID); ok {
+				rk = rank{1, up.Cost(probeIn, probeOut, 0, 0)}
+			} else if pr, ok, _ := r.Prices(s, m.ID); ok {
+				rk = rank{1, pr.Cost(probeIn, probeOut, 0, 0)}
+			}
+		}
+		ranks[m.ID] = rk
+	}
+	slices.SortStableFunc(out, func(a, b catalog.Model) int {
+		x, y := ranks[a.ID], ranks[b.ID]
+		if x.tier != y.tier {
+			return x.tier - y.tier
+		}
+		return cmp.Compare(x.cost, y.cost)
+	})
+	return out
 }
 
 func isClaude(id string) bool {
@@ -949,22 +1014,39 @@ func probe(ctx context.Context, p Provider, proto Protocol, url string, body []b
 
 func probeRetried(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) Result {
 	r := probeAt(ctx, p, proto, url, body, model, wait)
-	if r.Status != http.StatusNotFound {
+	page := r.Status == http.StatusBadGateway && ServedPage(r.Error)
+	if r.Status != http.StatusNotFound && !page {
 		return r
 	}
 	// a relay given without the /v1 it serves OpenAI's API under
 	// (Cyrus_4433 on X: claude-relay-service's …/openai, whose chat is at
-	// …/openai/v1/chat/completions, answered every model 404 Not Found)
-	// is asked there too, and an answer there sets the base right, so
-	// the gateway's requests go there as well
+	// …/openai/v1/chat/completions, answered every model 404 Not Found;
+	// sarosaka1023 on X: new-api's site answers its root's
+	// /chat/completions 200 with its web page) is asked there too, and an
+	// answer there sets the base right, so the gateway's requests go there
+	// as well
 	if base, at, ok := p.missingV1(proto, url); ok {
-		if v := probeAt(ctx, p, proto, at, body, model, wait); v.OK {
+		v := probeAt(ctx, p, proto, at, body, model, wait)
+		if v.OK {
 			p.setV1(base)
 			v.V1 = base + "/v1"
 			return v
 		}
+		if page && v.Status != 0 && v.Status != http.StatusNotFound && !(v.Status == http.StatusBadGateway && ServedPage(v.Error)) {
+			// the API is there, and refused (a key it doesn't take): its
+			// refusal is the answer, and says where it is
+			v.Error += " — " + MissingV1Hint(base)
+			return v
+		}
 	}
 	return r
+}
+
+// MissingV1Hint says what to change when a relay's base URL base, given
+// without /v1, was answered with the relay's web page and its API under
+// /v1 answered.
+func MissingV1Hint(base string) string {
+	return "the Base URL " + base + " answers with the relay's website, not its API, which is under /v1: set the Base URL to " + base + "/v1"
 }
 
 func probeAt(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) Result {
@@ -996,15 +1078,30 @@ func probeAt(ctx context.Context, p Provider, proto Protocol, url string, body [
 // (…/api/plan/v3) is the vendor's API as written (fixV1).
 func (p Provider) missingV1(proto Protocol, url string) (base, at string, ok bool) {
 	end := map[Protocol]string{Chat: "/chat/completions", Responses: "/responses"}[proto]
-	if end == "" || p.Account != nil || p.IsAzure() || p.IsBedrock() || p.IsVertex() {
+	if end == "" {
 		return "", "", false
 	}
 	base, found := strings.CutSuffix(url, end)
-	if !found || base == "" || catalog.Versioned(base) || strings.TrimRight(base, "/") != strings.TrimRight(p.Base(proto), "/") {
+	if !found || base == "" || strings.TrimRight(base, "/") != p.v1Missable(proto) {
 		return "", "", false
 	}
 	base = strings.TrimRight(base, "/")
 	return base, base + "/v1" + end, true
+}
+
+// v1Missable is p's OpenAI base for proto, without a trailing slash, when
+// it is one a relay's /v1 may be missing from (missingV1): a URL, not an
+// account's or a cloud's, with no version in its path (catalog.Versioned:
+// a vendor's …/v3 or …/v1beta is its API as written); "" otherwise.
+func (p Provider) v1Missable(proto Protocol) string {
+	if proto != Chat && proto != Responses || p.Account != nil || p.IsAzure() || p.IsBedrock() || p.IsVertex() {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(p.Base(proto)), "/")
+	if base == "" || catalog.Versioned(base) {
+		return ""
+	}
+	return base
 }
 
 func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) (r Result) {
@@ -1139,6 +1236,11 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// Zhipu's Responses API refuses a key 200, in an envelope: the
 		// refusal it is, not a green check (@xanahopper on X)
 		res = ZhipuEnveloped(req, res)
+		// a web page or an empty body answered 200 is no answer, as the
+		// gateway reads it (NotAnAPIReply): a relay's site, which answers
+		// any path it doesn't serve, made a wrong Gemini URL's models
+		// green while agents' requests there failed (Neo on Discord)
+		res = NotAnAPIReply(res, "")
 	}
 	r.Millis = time.Since(start).Milliseconds()
 	if err != nil {
@@ -1172,6 +1274,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	r.Error = APIError(b, res.Status)
+	if hint := p.NoCreditHint(res.StatusCode, b); hint != "" {
+		r.Error += " — " + hint
+	}
 	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
 		// asked not to wait (FallbackHeader), a plugin says its vendor's
 		// queue at once. A model in a queue is served, and an agent's

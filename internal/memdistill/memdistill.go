@@ -101,6 +101,9 @@ type State struct {
 	// Left is how many were due and not read when the last run ended:
 	// stopped, failed or past PerRun
 	Left int `json:"left,omitempty"`
+	// Reads is the reading the Done marks were made by (reads): marks
+	// an older one made of an agent it read wrong are dropped
+	Reads int `json:"reads,omitempty"`
 	// Dream is the nightly tidy switched on (dream.go), DreamSince when
 	Dream      bool      `json:"dream,omitempty"`
 	DreamSince time.Time `json:"dreamSince,omitzero"`
@@ -318,6 +321,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 	if model == "" {
 		model = auto
 	}
+	reread(&st)
 	var res ran
 	var runErr error
 	if model == "" {
@@ -333,6 +337,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 		if runErr != nil {
 			s.Error = runErr.Error()
 		}
+		reread(s)
 		if s.Done == nil {
 			s.Done = map[string]time.Time{}
 		}
@@ -420,6 +425,30 @@ func due(st State, t time.Time) ([]sessions.Session, time.Time) {
 }
 
 func key(s sessions.Session) string { return s.Agent + "/" + s.ID }
+
+// reads is how sessions are read; each step names the agents read wrong
+// before it, whose sessions are read again. 1: WorkBuddy's turns, each
+// its context and the user's words in one block, were read as context
+// whole, so every session had no turns and was marked done unread
+// (bxgz233 on X).
+const reads = 1
+
+var rereadAgents = []string{"workbuddy", "workbuddy-ai", "codebuddy"}
+
+// reread drops the Done marks a reading older than reads made of the
+// agents it read wrong.
+func reread(s *State) {
+	if s.Reads >= reads {
+		return
+	}
+	for k := range s.Done {
+		agent, _, _ := strings.Cut(k, "/")
+		if slices.Contains(rereadAgents, agent) {
+			delete(s.Done, k)
+		}
+	}
+	s.Reads = reads
+}
 
 func run(ctx context.Context, st State, model, effort string, complete Complete, limit int) (ran, error) {
 	r := ran{done: map[string]time.Time{}}
@@ -646,8 +675,12 @@ func keep(fs []found, s sessions.Session, proj *memory.Project, their string) in
 // Keep runs Run first after first, then every interval, until ctx ends,
 // and Dream after it when one is due (Dreams); auto gives the automatic
 // model at each run. Each tick applies memory's retention first
-// (memory.Prune), distilling on or off.
-func Keep(ctx context.Context, first, interval time.Duration, auto func() string, complete Complete) {
+// (memory.Prune), distilling on or off. serves, when not nil, says
+// whether complete can be sent anything now: a magpie beside the one
+// serving the gateway leaves the reading and the tidy to that one, which
+// runs Keep too, rather than writing its own failure into distill.json
+// every hour (#7399).
+func Keep(ctx context.Context, first, interval time.Duration, auto func() string, complete Complete, serves func() bool) {
 	t := time.NewTimer(first)
 	defer t.Stop()
 	for {
@@ -661,6 +694,9 @@ func Keep(ctx context.Context, first, interval time.Duration, auto func() string
 		// by agents leave candidates and archived ones too
 		if _, err := memory.Prune(); err != nil {
 			log.Println("memory: retention:", err)
+		}
+		if serves != nil && !serves() {
+			continue
 		}
 		// switched off (the default): nothing to read, nor a model to
 		// ask. auto picks one from every provider's models, and that
