@@ -28,6 +28,8 @@ const summaryFixture = `{"providers":[
   "nextExpiryAt":"2099-12-31T15:59:59.000Z","credits":[{"amount":7,"expiresAt":"2099-11-30T00:00:00.000Z"}]},
  {"provider":"codearts","displayName":"CodeArts 华为云 · a1ether","accountId":"CodeArts 华为云 · a1ether",
   "nextExpiryAt":"2099-10-31T15:20:32.258Z","credits":[{"amount":0,"expiresAt":"2099-01-01T00:00:00.000Z"}]},
+ {"provider":"lingxi","displayName":"WPS 灵犀 · A1ether","accountId":"WPS 灵犀 · A1ether",
+  "nextExpiryAt":"2099-11-20T00:00:00.000Z","credits":[]},
  {"provider":"xiaohuanxiong","displayName":"商汤小浣熊 · RaccoonMadison","accountId":"商汤小浣熊 · RaccoonMadison",
   "nextExpiryAt":"2099-11-08T15:59:59.000Z","balance":{"amount":9000,"currency":"CREDITS"},
   "credits":[{"amount":1500,"expiresAt":"2099-11-08T15:59:59.000Z"},{"amount":7500,"expiresAt":null}]},
@@ -94,6 +96,7 @@ func TestEarliestByProvider(t *testing.T) {
 	bookWant := time.Date(2099, 10, 31, 15, 59, 59, 0, time.UTC)
 	phoneWant := time.Date(2099, 11, 30, 0, 0, 0, 0, time.UTC)
 	artsWant := time.Date(2099, 10, 31, 15, 20, 32, 258_000_000, time.UTC)
+	lingxiWant := time.Date(2099, 11, 20, 0, 0, 0, 0, time.UTC)
 
 	// the first question asks for a read and goes by nothing yet
 	if at, ok := Earliest("qoder-cn", "01a0708c-2feb-7d2d-a9d3-cc03e2782303"); ok {
@@ -109,6 +112,7 @@ func TestEarliestByProvider(t *testing.T) {
 		{"workbuddy", "夜雨声烦", bookWant},                                 // its own lot on the card
 		{"workbuddy", "188****1835", phoneWant},                         // its own, not the other's
 		{"codearts", "iam::2685bc4135054f8b804bf604e64b6032:user:a1ether", artsWant},
+		{"wps-lingxi", "A1ether", lingxiWant}, // the board's lingxi is magpie's wps-lingxi
 	} {
 		at, ok := Earliest(c.provider, c.user)
 		if !ok || !at.Equal(c.want) {

@@ -272,6 +272,7 @@ var powermeterProvider = map[string]string{
 	"codearts":       "codearts",
 	"minimax":        "minimax-code",
 	"qwenwork":       "qwenwork",
+	"lingxi":         "wps-lingxi",
 	"xiaohuanxiong":  "raccoon",
 	"a1etheropenai":  "a1ether",
 }
