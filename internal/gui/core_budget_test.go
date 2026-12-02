@@ -12,10 +12,11 @@ import (
 // whole-line comments: everything index.html loads that isn't a plugin's
 // (assets/plugins/<id>/) and isn't the words (i18n.js). A page belongs in
 // a plugin. Each page moved out lowers these to what is left, so a page
-// can't quietly grow back into the core; a change that needs more raises
-// them and says why in its commit. Comments aren't counted, so they are
-// never what pays for a change (#5918); the history of each number is in
-// `git log -L` of this file.
+// can't quietly grow back into the core. A change that needs more moves
+// something out first (docs/code-standards.md); a raise says why in its
+// commit body, not here: `git log -L` of this file is each number's
+// history. Comments aren't counted, so they are never what pays for a
+// change (#5918).
 const (
 	// The fork's Expiry first routing in the editor's ROUTINGS (app.js)
 	// adds 342 to each number below.
