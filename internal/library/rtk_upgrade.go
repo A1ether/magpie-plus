@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/source"
@@ -787,7 +788,8 @@ func UpgradeRTK() (*RTKView, error) {
 		}
 		return nil, fmt.Errorf("magpie can't tell how the rtk at %s was installed — update it the way you installed it", bin)
 	}
-	before := rtkVersion()
+	before := ""
+	installed := ""
 	none := false
 	if c[0] == rtkWindowsRelease {
 		// no package manager and no installer to run: magpie downloads
@@ -799,7 +801,9 @@ func UpgradeRTK() (*RTKView, error) {
 		if err := installRTKWindowsRelease(version, c[1]); err != nil {
 			return nil, err
 		}
+		installed = version
 	} else {
+		before = rtkVersion()
 		var env []string
 		if c[0] == "sh" {
 			env = []string{"RTK_INSTALL_DIR=" + c[3]}
@@ -825,7 +829,7 @@ func UpgradeRTK() (*RTKView, error) {
 			}
 		}
 	}
-	v := ReadRTK()
+	v := readRTK(installed)
 	// an upgrade through a package manager leaves it with the newest it
 	// has; the release path above has no package manager to record for
 	rtkChannelHas(c, v.Version)
@@ -857,7 +861,19 @@ func UpgradeRTK() (*RTKView, error) {
 // installs over the copy.
 func runCargoRTK(c []string, bin string, timeout time.Duration) error {
 	var env []string
-	if dir, err := os.MkdirTemp("", "magpie-rtk-cargo-"); err == nil {
+	// in magpie's cache, on the user's disk: rtk's build is hundreds of MB,
+	// more than a small temp folder (a tmpfs) has room for, as cargo's
+	// own default in it would be
+	cache := appdir.Cache()
+	os.MkdirAll(cache, 0o755)
+	// one a magpie that quit mid-build left
+	old, _ := filepath.Glob(filepath.Join(cache, "rtk-cargo-*"))
+	for _, d := range old {
+		if fi, err := os.Stat(d); err == nil && time.Since(fi.ModTime()) > 24*time.Hour {
+			os.RemoveAll(d)
+		}
+	}
+	if dir, err := os.MkdirTemp(cache, "rtk-cargo-"); err == nil {
 		defer os.RemoveAll(dir)
 		env = append(env, "CARGO_TARGET_DIR="+dir)
 	}
