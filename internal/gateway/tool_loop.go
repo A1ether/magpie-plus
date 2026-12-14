@@ -69,15 +69,7 @@ func (s *Server) toolLoopGuard(w http.ResponseWriter, r *http.Request, from prov
 	if settings.Shared().NoLoopGuard || !mayLoop(from, body) {
 		return body, false
 	}
-	tail := tailOf(from, body)
-	if (from == provider.Anthropic || from == provider.Chat) && !textToolNotes(tail) {
-		return body, false
-	}
-	req, err := parse(from, tail)
-	if err != nil {
-		return body, false // serve says what is wrong with it
-	}
-	loop, ok := toolLoopOf(req.Messages)
+	req, loop, ok := loopIn(from, body)
 	if !ok {
 		return body, false
 	}
@@ -94,6 +86,32 @@ func (s *Server) toolLoopGuard(w http.ResponseWriter, r *http.Request, from prov
 		writeLocalText(w, from, req, loop.notice(conversationLang(from, body)))
 	})
 	return body, true
+}
+
+// loopIn is the tool loop body's conversation ends in, with the parse of
+// the tail it was found in, or ok false.
+func loopIn(from provider.Protocol, body []byte) (_ *Request, _ toolLoop, ok bool) {
+	// the newest few items first: a conversation whose newest two turns
+	// differ is in no loop, and that is most turns of most conversations
+	tail, whole := peekOf(from, body)
+	if !whole {
+		if req, err := parse(from, tail); err == nil && !mayRepeat(req.Messages) {
+			return nil, toolLoop{}, false
+		}
+		tail = tailOf(from, body)
+	}
+	if (from == provider.Anthropic || from == provider.Chat) && !textToolNotes(tail) {
+		return nil, toolLoop{}, false
+	}
+	req, err := parse(from, tail)
+	if err != nil {
+		return nil, toolLoop{}, false // serve says what is wrong with it
+	}
+	loop, ok := toolLoopOf(req.Messages)
+	if !ok {
+		return nil, toolLoop{}, false
+	}
+	return req, loop, true
 }
 
 // mayLoop: body has results enough to hold a loop.
@@ -150,9 +168,37 @@ const tailItems = 8 * toolLoopStops
 // took ~30ms and 20MB a turn of 1.5MB; gjson finds the items without
 // decoding them. A body whose conversation isn't such a list is as it came.
 func tailOf(from provider.Protocol, body []byte) []byte {
+	b, _ := tailOfN(from, body, tailItems)
+	return b
+}
+
+// peekItems is how many of a conversation's newest items the guard reads
+// first, for its newest two turns (mayRepeat). Each turn the guard parsed
+// the newest tailItems to compare two turns: ~0.55 MB a 370 KB Claude Code
+// request, a sixth of all the gateway allocated for it.
+const peekItems = 2 * 8
+
+// peekOf is the body the guard reads first: a request of the newest
+// peekItems of its conversation and nothing else, as mayRepeat reads the
+// messages only, and the messages are read alone. With the request's
+// tools and system beside them (~73 KB a Claude Code request), they were
+// copied and parsed on every turn of a long conversation. whole is
+// tailOfN's.
+func peekOf(from provider.Protocol, body []byte) (_ []byte, whole bool) {
+	return tailOfIn(from, body, peekItems, true)
+}
+
+// tailOfN is tailOf with the newest keep items (at most tailItems), and
+// whole true when the list had no more than keep, the body as it came.
+func tailOfN(from provider.Protocol, body []byte, keep int) (_ []byte, whole bool) {
+	return tailOfIn(from, body, keep, false)
+}
+
+// tailOfIn is tailOfN; bare, the conversation alone, under its key.
+func tailOfIn(from provider.Protocol, body []byte, keep int, bare bool) (_ []byte, whole bool) {
 	list := getIn(body, conversationKey[from])
 	if !list.IsArray() || list.Index <= 0 {
-		return body
+		return body, true
 	}
 	// the newest tailItems items, in a ring: a list of every item was
 	// some 90 KB a 1,000-item Codex input, made on every agent turn
@@ -163,27 +209,32 @@ func tailOf(from provider.Protocol, body []byte) []byte {
 	var ring [tailItems]item
 	n := 0
 	list.ForEach(func(_, v gjson.Result) bool {
-		ring[n%tailItems] = item{v.Raw, v.Index}
+		ring[n%keep] = item{v.Raw, v.Index}
 		n++
 		return true
 	})
-	if n <= tailItems {
-		return body
+	if n <= keep {
+		return body, true
 	}
-	first, last := ring[n%tailItems], ring[(n-1)%tailItems]
+	first, last := ring[n%keep], ring[(n-1)%keep]
+	items := last.index + len(last.raw) - first.index + 2
+	head, rest := body[:list.Index], body[list.Index+len(list.Raw):]
+	if bare {
+		head, rest = append(append([]byte(`{"`), conversationKey[from]...), `":`...), []byte("}")
+	}
 	// a slice made to its size, not a bytes.Buffer: under -race the
 	// Buffer's Grow allocates its slice twice
-	b := make([]byte, 0, len(body)-list.Index-len(list.Raw)+last.index+len(last.raw)-first.index+list.Index+2)
-	b = append(b, body[:list.Index]...)
-	b = append(b, '[')
-	for i := range tailItems {
+	out := make([]byte, 0, len(head)+items+len(rest))
+	out = append(out, head...)
+	out = append(out, '[')
+	for i := range keep {
 		if i > 0 {
-			b = append(b, ',')
+			out = append(out, ',')
 		}
-		b = append(b, ring[(n+i)%tailItems].raw...)
+		out = append(out, ring[(n+i)%keep].raw...)
 	}
-	b = append(b, ']')
-	return append(b, body[list.Index+len(list.Raw):]...)
+	out = append(out, ']')
+	return append(out, rest...), false
 }
 
 // toolLoop is a conversation's newest exchange and how many turns in a row
@@ -202,9 +253,31 @@ type toolLoop struct {
 // ~0.6 MB a request summing turns it never compared).
 func toolLoopOf(msgs []Message) (toolLoop, bool) {
 	runs := turnRuns(msgs)
-	var last exchange
-	n := 0
-	for i := len(runs) - 1; i >= 1; i -= 2 {
+	last, n := repeats(runs, len(runs))
+	if n < toolLoopRepeats {
+		return toolLoop{}, false
+	}
+	return toolLoop{calls: last.calls, turns: n}, true
+}
+
+// mayRepeat is false when msgs, a conversation's newest items, end in two
+// turns that aren't one exchange (or in a turn of waits), so are in no
+// loop: what toolLoopOf finds of every longer tail of the conversation.
+// It can't tell when the oldest of the four runs it compares may be cut
+// short at the items' start, the first run.
+func mayRepeat(msgs []Message) bool {
+	runs := turnRuns(msgs)
+	if len(runs) < 5 {
+		return true
+	}
+	_, n := repeats(runs, 2)
+	return n >= 2
+}
+
+// repeats is runs' newest exchange and how many turns in a row, newest
+// first and at most most, made it; 0 when the newest is all waits.
+func repeats(runs []turnRun, most int) (last exchange, n int) {
+	for i := len(runs) - 1; i >= 1 && n < most; i -= 2 {
 		said, asked := runs[i], runs[i-1]
 		if said.role != "user" || asked.role != "assistant" {
 			break
@@ -215,7 +288,7 @@ func toolLoopOf(msgs []Message) (toolLoop, bool) {
 		}
 		if n == 0 {
 			if allWaits(e.calls) {
-				return toolLoop{}, false
+				return exchange{}, 0
 			}
 			last = e
 		} else if e.sum != last.sum {
@@ -223,10 +296,7 @@ func toolLoopOf(msgs []Message) (toolLoop, bool) {
 		}
 		n++
 	}
-	if n < toolLoopRepeats {
-		return toolLoop{}, false
-	}
-	return toolLoop{calls: last.calls, turns: n}, true
+	return last, n
 }
 
 // A call made to wait (clock__sleep {"duration_ms":60000} while CI runs)

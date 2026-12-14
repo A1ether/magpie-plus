@@ -1009,9 +1009,21 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 			// the user's own skill by that name in ~/.agents/skills, not the
 			// library's files: the agent has a skill of its own called so,
 			// the user's to settle as for one in its own folder
+			// (or, as the user chose, kept unsaid or set aside: skill_ownway.go)
 			if q, same := rivals().rival(s.Name); q != "" && !same {
-				res.Problems = append(res.Problems, Problem{Agent: id, What: "skill:" + s.Name, Own: true,
-					Error: fmt.Sprintf("%s already has a skill of its own called %s, in %s", t.Agent.Name, s.Name, q)})
+				switch l.ownWay() {
+				case OwnKeep:
+				case OwnLibrary:
+					if _, err := setAside(id, q); err != nil {
+						res.fail(id, "skill:"+s.Name, err)
+					} else {
+						own = nil // read again: it is gone from there
+						res.changed(id)
+					}
+				default:
+					res.Problems = append(res.Problems, Problem{Agent: id, What: "skill:" + s.Name, Own: true,
+						Error: fmt.Sprintf("%s already has a skill of its own called %s, in %s", t.Agent.Name, s.Name, q)})
+				}
 			}
 			// a copy of its own of the very same files would be the skill
 			// twice as much as a link: kept aside, as it would be for one
@@ -1082,16 +1094,24 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 			// a copy of it (what installed it put it back, or copied it
 			// into each agent, as CC Switch does), gives way to the
 			// library's, kept aside; one that differs is the user's to
-			// settle (UseLibrarySkill, KeepAgentSkill)
+			// settle (UseLibrarySkill, KeepAgentSkill), or settled already
+			// by the way the user chose (skill_ownway.go): kept unsaid, or
+			// set aside for the library's as a copy is
 			if !sameTree(p, skillDir(s.Name)) {
 				// not ticked for it, only had through ~/.agents/skills
 				// (alsoOwn): its own stays, unsaid
 				if !s.gives(id) {
 					continue
 				}
-				res.Problems = append(res.Problems, Problem{Agent: id, What: "skill:" + s.Name, Own: true,
-					Error: fmt.Sprintf("%s already has a skill of its own called %s", t.Agent.Name, s.Name)})
-				continue
+				switch l.ownWay() {
+				case OwnKeep:
+					continue
+				case OwnLibrary:
+				default:
+					res.Problems = append(res.Problems, Problem{Agent: id, What: "skill:" + s.Name, Own: true,
+						Error: fmt.Sprintf("%s already has a skill of its own called %s", t.Agent.Name, s.Name)})
+					continue
+				}
 			}
 			if _, err := setAside(id, p); err != nil {
 				res.fail(id, "skill:"+s.Name, err)
@@ -1336,12 +1356,20 @@ var wholeTimeout = 2 * time.Minute
 
 func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 	c := &http.Client{Timeout: wholeTimeout}
+	anon := anonymous(ctx)
 	get := func(u string) (*http.Response, bool, error) {
 		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 		req.Header.Set("User-Agent", "magpie")
+		if anon {
+			resp, err := source.DoOfficial(c, req)
+			return resp, false, err
+		}
 		return doGitHub(req, func(r *http.Request) (*http.Response, error) { return source.DoOfficial(c, r) })
 	}
-	if tooBig.has(src) {
+	// fetchSkillFiles lists and fetches with the user's token: an
+	// anonymous install first has codeload hand the repository out
+	// without one, which it does for a public one only
+	if tooBig.has(src) && !anon {
 		return fetchSkillFiles(ctx, src, name)
 	}
 	resp, _, err := get(tarballURL(src.Repo, src.Ref))
@@ -1349,7 +1377,7 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		return "", fmt.Errorf("couldn't reach GitHub: %w", err)
 	}
 	token := false
-	if resp.StatusCode == 404 {
+	if resp.StatusCode == 404 && !anon {
 		if t, _ := GitHubToken(); t != "" {
 			resp.Body.Close()
 			ref := ""
@@ -1368,6 +1396,9 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		if src.Ref != "" {
 			what = src.Repo + " at " + src.Ref
 		}
+		if anon {
+			return "", fmt.Errorf("GitHub has no public %s: the management API installs only what anyone can download", what)
+		}
 		if !token {
 			return "", fmt.Errorf("GitHub has no %s (a private repository installs with a GitHub token that can read it, set in Settings › Network and sharing)", what)
 		}
@@ -1381,6 +1412,10 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		return "", fmt.Errorf("GitHub is limiting requests from here; try again in a while")
 	case resp.StatusCode != 200:
 		return "", fmt.Errorf("GitHub answered %s", resp.Status)
+	}
+	if anon && tooBig.has(src) {
+		// codeload handed it out to anyone: a public repository
+		return fetchSkillFiles(ctx, src, name)
 	}
 	tmp, err := newDownload()
 	if err != nil {
@@ -1777,7 +1812,9 @@ func cachedProbeFor(ctx context.Context, input, name string) (*Probe, error) {
 	}
 	probes.Unlock()
 	for _, e := range es {
-		if e != nil {
+		// one the user's own token or git fetched may be of a private
+		// repository: an anonymous install fetches it again as anyone
+		if e != nil && !anonymous(ctx) {
 			if _, err := os.Stat(e.tmp); err == nil {
 				return e.p, nil
 			}
@@ -1797,6 +1834,18 @@ func InstallSkills(input string, paths, agents []string) (*Result, error) {
 // InstallSkillsCtx is InstallSkills whose download, when its probe is
 // gone, ctx stops; once the library's change begins it goes on.
 func InstallSkillsCtx(ctx context.Context, input string, paths, agents []string) (*Result, error) {
+	return installSkillsInto(ctx, input, paths, agents, "")
+}
+
+// InstallSkillsInProjectCtx is InstallSkillsCtx into one project
+// (Kxsg79bEYFP4 on X): the skills go into the library for no agent of
+// their own and into the project at dir for the agents named, in one
+// change (intoProject).
+func InstallSkillsInProjectCtx(ctx context.Context, input string, paths []string, dir string, agents []string) (*Result, error) {
+	return installSkillsInto(ctx, input, paths, agents, dir)
+}
+
+func installSkillsInto(ctx context.Context, input string, paths, agents []string, dir string) (*Result, error) {
 	p, err := cachedProbe(ctx, input)
 	if err != nil {
 		return nil, err
@@ -1805,14 +1854,55 @@ func InstallSkillsCtx(ctx context.Context, input string, paths, agents []string)
 		return nil, ErrCancelled
 	}
 	return installChange(func(l *Library, in *installed) error {
-		if err := installFrom(l, p, paths, agents, true, in); err != nil {
+		give, global, err := l.intoProject(dir, agents)
+		if err != nil {
+			return err
+		}
+		if err := installFrom(l, p, paths, global, true, in); err != nil {
 			return err
 		}
 		// a folder picked whole is followed: its new skills come in with
 		// an update (takesAll)
 		l.tookWhole(p, paths)
+		give(in)
 		return nil
 	})
+}
+
+// intoProject is where an install's skills go. With no dir, to the agents
+// named user-wide, as before. With one, the agents named are the
+// project's: each is checked before anything is installed, the skills go
+// into the library for no agent of their own, and give then adds every
+// skill the install added, had or linked to the project for those agents,
+// beside the agents the project has it for already.
+func (l *Library) intoProject(dir string, agents []string) (give func(*installed), global []string, err error) {
+	if dir == "" {
+		return func(*installed) {}, agents, nil
+	}
+	p := l.project(dir)
+	if p == nil {
+		return nil, nil, fmt.Errorf("no project %s", dir)
+	}
+	var ids []string
+	for _, id := range agents {
+		if ProjectSkillsDir(id) == "" {
+			return nil, nil, fmt.Errorf("magpie knows of no folder %s reads a project's skills from", id)
+		}
+		ids = set(ids, id, true)
+	}
+	if len(ids) == 0 {
+		return nil, nil, errors.New("no agents given for the project")
+	}
+	return func(in *installed) {
+		for _, name := range slices.Concat(in.added, in.had, in.linked) {
+			if p.Skills == nil {
+				p.Skills = map[string][]string{}
+			}
+			for _, id := range ids {
+				p.Skills[name] = set(p.Skills[name], id, true)
+			}
+		}
+	}, []string{}, nil
 }
 
 // installed is what an install did with each skill picked: added, had

@@ -450,8 +450,8 @@ export const FakePlugin = async ({ client, magpie }) => ({
           { name: "Week", used: 10, resetsAt: Math.floor(born / 1000) + 86400, span: 7 * 86400, amount: 120, limit: 1200, unit: "credits",
             runsOutAt: Math.floor(born / 1000) + 2 * 86400, runsOut: 80 },
           // a run-out the host can't read is not told; what outlasts the
-          // reset is passed on (plugins#1731)
-          { name: "Extra", used: 250, display: "$2.50", aside: true, runsOutAt: "not a date", runsOut: "12", outlasts: 7 },
+          // reset is passed on (plugins#1731), and that it was given free
+          { name: "Extra", used: 250, display: "$2.50", aside: true, runsOutAt: "not a date", runsOut: "12", outlasts: 7, free: true },
         ],
       }
     },
@@ -504,8 +504,11 @@ export const FakePlugin = async ({ client, magpie }) => ({
     // account's name/uid, so two of one name tell apart), and the
     // answer said by the key: ck-claim gives 50 on a 3-day streak, ck-done
     // is in already, ck-captcha is asked a captcha, ck-throw can't reach
-    // the vendor, ck-odd answers no outcome magpie knows, and ck-until
-    // answers what the test wrote to <FAKE_CHECKIN>.until ({outcome, until})
+    // the vendor, ck-odd answers no outcome magpie knows, ck-until
+    // answers what the test wrote to <FAKE_CHECKIN>.until ({outcome, until}),
+    // and ck-action has a claim only the user can finish, said as
+    // action_required where magpie.checkinActionRequired says the host
+    // takes it, inactive where it doesn't (#9960)
     ...(process.env.FAKE_CHECKIN
       ? {
           checkin: async (getAuth) => {
@@ -540,6 +543,10 @@ export const FakePlugin = async ({ client, magpie }) => ({
                 return { outcome: "done", signIn: "renewed" }
               case "ck-odd":
                 return { outcome: "yes", message: "the daily credits were refreshed" }
+              case "ck-action":
+                return magpie?.checkinActionRequired === true
+                  ? { outcome: "action_required", message: "pick a billing account and accept the terms at https://fake.example/credits" }
+                  : { outcome: "inactive", message: "credits to claim at https://fake.example/credits" }
               case "ck-until":
                 return JSON.parse(fs.readFileSync(process.env.FAKE_CHECKIN + ".until", "utf8"))
             }
