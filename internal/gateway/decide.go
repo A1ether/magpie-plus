@@ -630,7 +630,7 @@ func (s *Server) keepDecide(ctx context.Context, p provider.Provider, rec *usage
 	rec.RouteID = tr.ID
 	call := Call{Route: tr.ID, Time: rec.Time, From: provider.Chat, To: provider.Chat, Model: model, Provider: p.ID,
 		Agent: rec.Agent, Kind: "routing", Status: rec.Status, Millis: rec.Millis, Error: rec.Error,
-		Usage: Usage{Input: rec.Input, Output: rec.Output}}
+		Usage: Usage{Input: rec.Input, Output: rec.Output}, refused: d.off}
 	if d.sent != nil {
 		rec.Archive = archiveOwn(call, d.sent, d.body, d.status, d.header, d.answer)
 		call.Archive = rec.Archive
@@ -648,6 +648,9 @@ func (s *Server) keepDecide(ctx context.Context, p provider.Provider, rec *usage
 // sent and its body (in the provider's own shape), for the request archive,
 // and the answer's status, body and headers.
 type decided struct {
+	// off: the model is one the user disabled, so nothing was sent
+	// (Call.refused)
+	off    bool
 	sent   *http.Request
 	body   []byte
 	status int
@@ -666,7 +669,19 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 	// classifier, a decision group's members: a model the user disabled
 	// (#1867) is never asked
 	if msg, off := modelOff(p, model, p.ID+"/"+model); off {
-		return decided{}, errors.New(msg)
+		return decided{off: true}, errors.New(msg)
+	}
+	// Bailian's decision model named by its preview id, as an account or
+	// a routing group saved before 12-15 names it, is asked as the id
+	// Bailian's doc gives (hoky on X: decision-model-preview had 404)
+	if sent := p.DecideModelSent(model); sent != model {
+		// the id it goes as is held to the user's disabled list too: a
+		// pattern for decision-model holds back a request naming the
+		// preview id
+		if msg, off := modelOff(p, sent, p.ID+"/"+sent); off {
+			return decided{off: true}, errors.New(msg)
+		}
+		model, body = sent, withModel(body, sent)
 	}
 	ctx = s.metered(p.Via(ctx), p, "") // counted against its MaxRPM (rpm.go)
 	u, err := p.DecideModelURL(ctx, model)
@@ -769,6 +784,12 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		// no decision model by that name, but one OpenAI's Decisions
 		// API serves: asked there, the request and its answer
 		// translated (decisions_systemone.go)
+		// a model its plugin marks without saying decide on its
+		// provider (#10344): told so, not sent to the Decisions API
+		if msg := pluginDecideUnsaid(q.Model); msg != "" && decideTold(r, q.Model) {
+			writeError(w, provider.Chat, http.StatusBadRequest, msg)
+			return
+		}
 		if st := provider.DecideRouteStatus(err); st == http.StatusNotFound && s.systemOneByDecisions(w, r, body, q.Model) {
 			return
 		}

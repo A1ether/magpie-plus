@@ -58,6 +58,8 @@ type cRequest struct {
 		} `json:"function"`
 	} `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	ToolConfig          json.RawMessage `json:"toolConfig,omitempty"`
+	ExtraBody           json.RawMessage `json:"extra_body,omitempty"`
 	WebSearchOptions    json.RawMessage `json:"web_search_options,omitempty"`
 	MaxTokens           int             `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
@@ -144,6 +146,15 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	r := &Request{Model: c.Model, MaxTokens: c.MaxCompletionTokens, Temp: c.Temperature, TopP: c.TopP,
 		Stream: c.Stream, Effort: chatEffort(&c), Parallel: c.ParallelToolCalls, Fast: c.ServiceTier == "priority" || c.ServiceTier == "ultrafast", Ultrafast: c.ServiceTier == "ultrafast", Tier: c.ServiceTier,
 		CacheKey: c.PromptCacheKey, Format: openAIFormat(c.ResponseFormat), AccessPrograms: keep(c.AccessPrograms)}
+	// Only an opt-in on the client's stream, before a whole reply may
+	// itself be asked streamed. Leave tool_choice in charge of the mode.
+	if c.Stream && (len(c.ToolConfig) > 0 || len(c.ExtraBody) > 0) {
+		flag := gjson.GetBytes(c.ToolConfig, "functionCallingConfig.streamFunctionCallArguments")
+		if !flag.Exists() {
+			flag = gjson.GetBytes(c.ExtraBody, "google.tool_config.function_calling_config.stream_function_call_arguments")
+		}
+		r.streamFunctionCallArguments = flag.Type == gjson.True
+	}
 	if r.MaxTokens == 0 {
 		r.MaxTokens = c.MaxTokens
 	}
@@ -885,6 +896,11 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 				if r.audioOn && isAudio(p) && p.Data != "" && m.Role == "user" {
 					plain = false
 					content = append(content, chatAudioPart(p, r.chatAudio))
+					break
+				}
+				if r.pdfOn && isPDF(p) && p.Data != "" && m.Role == "user" {
+					plain = false
+					content = append(content, chatPDFPart(p))
 					break
 				}
 				// told of, not carried: Chat upstreams' file support is
@@ -2108,6 +2124,12 @@ func chatChoiceIndex(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", false
 	}
+	// nearly every chunk says 0: a lone digit is its own index, where
+	// the decodes below made an error, a number and a string of it on
+	// every chunk of a reply
+	if len(raw) == 1 && raw[0] >= '0' && raw[0] <= '9' {
+		return string(raw), true // one byte: a static string, no allocation
+	}
 	var text string
 	if decodeJSON(raw, &text) == nil {
 		raw = json.RawMessage(text)
@@ -2164,6 +2186,9 @@ type chatEncoder struct {
 	tool    int
 	sigs    int // reasoning_details entries given
 	col     collector
+	// out is the array each delta's chunk is written in, again for the
+	// next: what it is written to copies what it keeps, as a Writer does
+	out []byte
 }
 
 func (e *chatEncoder) chunk(delta map[string]any, finish any, usage any) {
@@ -2175,7 +2200,7 @@ func (e *chatEncoder) chunk(delta map[string]any, finish any, usage any) {
 		choices = append(choices, map[string]any{"index": 0, "delta": delta, "finish_reason": finish})
 	}
 	e.w.event("", map[string]any{"id": e.id, "object": "chat.completion.chunk", "created": e.created,
-		"model": e.model, "choices": choices, "usage": usage})
+		"model": e.w.modelName(e.model), "choices": choices, "usage": usage})
 }
 
 // deltaChunk writes the chunk chunk writes for a delta of one string,
@@ -2189,8 +2214,9 @@ func (e *chatEncoder) deltaChunk(lead, text string, tool int) {
 	const head = `data: {"choices":[{"delta":`
 	const mid = `,"finish_reason":null,"index":0}],"created":`
 	const tail = `,"object":"chat.completion.chunk","usage":null}` + "\n\n"
-	b := make([]byte, 0, len(head)+len(lead)+jsonStringSize(text)+len(mid)+20+
-		len(`},"index":}]}`)+20+len(`,"id":`)+jsonStringSize(e.id)+len(`,"model":`)+jsonStringSize(e.model)+len(tail))
+	model := e.w.modelName(e.model)
+	b := slices.Grow(e.out[:0], len(head)+len(lead)+jsonStringSize(text)+len(mid)+20+
+		len(`},"index":}]}`)+20+len(`,"id":`)+jsonStringSize(e.id)+len(`,"model":`)+jsonStringSize(model)+len(tail))
 	b = append(b, head...)
 	b = append(b, lead...)
 	b = appendJSONString(b, text)
@@ -2206,8 +2232,9 @@ func (e *chatEncoder) deltaChunk(lead, text string, tool int) {
 	b = append(b, `,"id":`...)
 	b = appendJSONString(b, e.id)
 	b = append(b, `,"model":`...)
-	b = appendJSONString(b, e.model)
+	b = appendJSONString(b, model)
 	b = append(b, tail...)
+	e.out = b
 	e.w.raw(b)
 }
 
