@@ -124,6 +124,9 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// it, as handle's and gemini's do (Jason on Discord: a held Codex
 		// turn showed as no model, "magpie · 0 on")
 		noteAsked(r.Context(), model)
+		// and kept for what Codex is told of the model that ran it
+		// (servedOnlyMoved), whatever magpie puts the turn on below
+		r = withCodexAsked(r, model)
 		// normalize Codex's "fast" word before the configured tier override,
 		// as /v1/responses does (gateway.go)
 		body = fastTier(body)
@@ -523,7 +526,7 @@ func canSeal(id string) bool {
 	if err != nil || p == nil {
 		return true
 	}
-	if p.Account != nil {
+	if p.Account != nil && !p.IsPlugin() {
 		return p.Account.Agent == "codex"
 	}
 	return provider.CodexMaySeal(*p)
@@ -736,13 +739,23 @@ func leadFirst(scope, parent string, cands []candidate, pl planned) ([]candidate
 // are or escaped as \uXXXX, so an item with neither can't have that type.
 // Decoding every item cost a long Codex request about 560 KB each time.
 func hasSealedAgentMessage(body []byte) bool {
+	// every item is a slice of the body: with no agent_message in it, as
+	// written or through an escape, no item can be one, and its input
+	// isn't walked (~0.9 ms a 2 MB Codex turn, asked up to three times)
+	if !mayBeAgentMessage(body) {
+		return false
+	}
 	found := false
-	inputItems(body, func(raw []byte) bool {
+	sealedWalk(body, func(raw []byte) bool {
 		found = mayBeAgentMessage(raw) && sealedAgentItem(raw)
 		return !found
 	})
 	return found
 }
+
+// sealedWalk walks a body's input items for hasSealedAgentMessage; a test
+// counts its walks.
+var sealedWalk = inputItems
 
 // mayBeAgentMessage says raw, an input item, holds agent_message as it is
 // or a \u escape that could write one of its characters (mayEscapeASCII).
@@ -936,8 +949,9 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 		return nil
 	}
 	others := p.AlsoOn()
-	// one whose sign-in its vendor revoked is the last asked (#1793)
-	revoked := func(o provider.Provider) bool { return provider.SignInMarked(o.Account) }
+	// one whose sign-in its vendor revoked is the last asked (#1793), as
+	// is one signed out otherwise, its refresh refused (signed_out.go)
+	revoked := provider.SignedOut()
 	// one held at its usage cap after those that aren't: the compact is
 	// refused at its cap (compactCapped), not spent past it
 	now := time.Now()
@@ -1266,6 +1280,15 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		// the thread (#7793); keep only the tiers the backend takes,
 		// matching provider.codexBody on /v1/responses
 		body = codexTierTakenOut(body)
+	}
+	// Codex's own drawing, which asks size "auto" every time, is asked at
+	// the resolution Settings set (codexAskedTier); untiered is the call
+	// as Codex sent it, asked once more should OpenAI turn that size away
+	var untiered []byte
+	if r.Method == http.MethodPost && (rest == "/images/generations" || rest == "/images/edits") {
+		if size := codexTierSize(body, codexAskedTier(body)); size != "" {
+			untiered, body = body, withString(body, "size", size)
+		}
 	}
 	u := base + rest
 	if r.URL.RawQuery != "" {
@@ -1701,6 +1724,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 					}
 				}
 			}
+			if untiered != nil && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusUnprocessableEntity) {
+				// the size the tier asked turned away: asked once more as
+				// Codex asked it, at the model's own (tierRefused)
+				res.Body.Close()
+				body, untiered = untiered, nil
+				continue
+			}
 			if rest != "/responses" || tries >= 3 || (res.StatusCode != 400 && res.StatusCode != 404) {
 				break
 			}
@@ -1835,6 +1865,12 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				out.Header()[k] = vs
 			}
 		}
+		// the model the backend ran it on, said only when it isn't the
+		// one magpie sent: one magpie moved the turn to is no flag on
+		// the account (backendMovedTo)
+		servedOnlyMoved(out.Header(), codexAskedOf(r.Context()), modelOf(body))
+		// and in the stream's events (served_events.go)
+		codexEventsOnlyMoved(res, codexAskedOf(r.Context()), modelOf(body))
 		if r.Method == http.MethodPost && rest == "/responses" && streams && base == provider.CodexBase && res.StatusCode < 400 && res.Header.Get("Content-Type") == "" {
 			// the ChatGPT backend (and codexSocket over it) streams without
 			// saying so: keep text/event-stream even without holdWriter
@@ -1908,7 +1944,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		if hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexBusy(hw.failure, hw.errBody()) && r.Context().Err() == nil {
 			// the backend too busy for the turn, said on its stream before
 			// any of the reply (#1418)
-			said := "OpenAI: " + string(hw.errBody())
+			said := "OpenAI: " + string(hw.errRaw())
 			if wait, ok := busyRules.asksAgain(hw.failure, res.Header, hw.errBody(), busyAgain, func(n int) (time.Duration, bool) { return passing(hw.failure, res.Header, hw.errBody(), n) }); ok {
 				res.Body.Close()
 				if !askAgain(hw.failure, said, wait) {
@@ -1928,7 +1964,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		if hw.mayAskAgain() && hw.failure != 0 && !hw.refused && codexAccountOut(hw.failure, hw.errBody()) && r.Context().Err() == nil && s.codexFallsBack(r, body) {
 			// the account out of its allowance, said on its stream before
 			// any of the reply: the fallbacks answer
-			said := "OpenAI: " + string(hw.errBody())
+			said := "OpenAI: " + string(hw.errRaw())
 			res.Body.Close()
 			handOut(hw.failure, said, hw.errBody())
 			end(hw.failure, said, 0, 0)
@@ -2186,13 +2222,20 @@ func handedOnOf(r *http.Request) *keptAlive {
 // them: a request handed on to the fallbacks (codexFallBack) after the
 // account was asked as often as it is asked.
 func fallbacksOnly(cands []candidate, pl planned, id, model string) ([]candidate, planned) {
-	own := func(c candidate) bool { return c.p.ID == id && c.model == model }
+	return candsWithout(cands, pl, func(c candidate) bool { return c.p.ID == id && c.model == model })
+}
+
+// candsWithout is cands and pl without the candidates own reports, each
+// list of the plan kept in step with its weights.
+func candsWithout(cands []candidate, pl planned, own func(candidate) bool) ([]candidate, planned) {
 	var kept []candidate
 	var order []Weighed
 	for i, c := range cands {
 		if !own(c) {
 			kept = append(kept, c)
-			order = append(order, pl.order[i])
+			if i < len(pl.order) {
+				order = append(order, pl.order[i])
+			}
 		}
 	}
 	cands, pl.order = kept, order
@@ -2984,6 +3027,23 @@ func codexMerged(own []any, cached, audio bool) []any {
 			}
 		}
 	}
+	// a model the user typed in that the list hides, as ChatGPT hides
+	// gpt-5.6-sol while it retires it, is shown: Codex offers no hidden
+	// one, and by magpie's id beside it it would lose the entry's own
+	// instructions, tool search and limits (sleepy_bin_cat on X). All else
+	// of the entry stays, the upgrade it names too, which Codex asks about
+	// once and moves nobody by itself. Every other hidden one stays hidden.
+	// Codex's last list has the entry as it was handed it: hidden again
+	// once the user took the model out.
+	see := codexVisibility(cached)
+	for _, m := range own {
+		if o, ok := m.(map[string]any); ok {
+			slug, _ := o["slug"].(string)
+			if v, _ := o["visibility"].(string); v != see(slug, v) {
+				o["visibility"] = see(slug, v)
+			}
+		}
+	}
 	// the windows the user set on the codex provider, as /v1/models says
 	// them (#674); a cached entry, which keeps what magpie handed Codex
 	// last, takes the account's own list's back when none is set
@@ -3118,6 +3178,28 @@ func codexMerged(own []any, cached, audio bool) []any {
 	// among the 100, wherever the user's order put them (maiya on Discord)
 	codexcat.FitOwn(all, usage.CodexUsed(), func(slug string) bool { return mine[slug] })
 	return all
+}
+
+// codexVisibility is the visibility magpie hands Codex a model of its own
+// with, given the one its entry has: a hidden one the user typed in is
+// listed (provider.CodexTyped). cached is for an entry read from Codex's
+// last list, which has it as magpie handed it: listed there, hidden by the
+// backend and not typed now, it is hidden again.
+func codexVisibility(cached bool) func(slug, was string) string {
+	typed := provider.CodexTyped()
+	var hides []string
+	if cached {
+		hides = provider.CodexHides()
+	}
+	return func(slug, was string) string {
+		switch {
+		case was == "hide" && typed[slug]:
+			return "list"
+		case was == "list" && !typed[slug] && slices.Contains(hides, slug):
+			return "hide"
+		}
+		return was
+	}
 }
 
 // modelsEtag is the X-Models-Etag of a backend reply as Codex should read

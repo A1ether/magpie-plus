@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,7 @@ import (
 	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/middleware"
+	"github.com/yetone/magpie/internal/netfs"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/notices"
 	"github.com/yetone/magpie/internal/plugin"
@@ -447,6 +449,10 @@ type stateJSON struct {
 	// #1505) that were read from their last good generation: the page
 	// tells the user once each
 	Recovered []lastgood.Note `json:"recovered,omitempty"`
+	// NetFS are magpie's folders on NFS, SMB or another network
+	// filesystem, where its SQLite files can be corrupted (netfs.Magpie,
+	// Linux only; kitemoon_X on X): the page tells the user once
+	NetFS []netfs.Mount `json:"netfs,omitempty"`
 	// Last: this is the state kept from the last read (laststate.go), for
 	// the page to draw while the fresh one is read
 	Last bool `json:"last,omitempty"`
@@ -573,6 +579,10 @@ type settingsJSON struct {
 	// Builtins are the built-in plugins: each one's switch, whether it
 	// runs and what of it is in use (builtins.go)
 	Builtins []builtinJSON `json:"builtins"`
+	// PrivacyGroups are the rule packs of the plugins that are on:
+	// Settings › Privacy & Security lists each under Mask personal data, with a
+	// switch for every category (pluginrules.go).
+	PrivacyGroups []privacyGroupJSON `json:"privacyGroups,omitempty"`
 	// ImageReader is the reader masking reads the text in images with
 	// on this computer (imgmask.Available); "" when there is none, so
 	// Privacy says images go unread
@@ -696,17 +706,21 @@ type settingsJSON struct {
 	// drafted with Automatic's model in its place (draftModel), and the
 	// row says so
 	GroupDraftMissing string `json:"groupDraftMissing,omitempty"`
+	// the reasoning levels of the model that drafts groups now, and the
+	// one it is asked at when one is picked (draftEfforts)
+	GroupDraftEfforts   []string `json:"groupDraftEfforts,omitempty"`
+	GroupDraftEffortNow string   `json:"groupDraftEffortNow,omitempty"`
 	// the models a request masking would change may go to as written
 	// (RedactRouteTo): those whose every route is set to go unmasked
 	// (gateway.MaskRoute)
 	MaskRouteModels []modelRef `json:"maskRouteModels"`
-	// every masking setting as Settings › Privacy's Copy writes it
+	// every masking setting as Settings › Privacy & Security's Copy writes it
 	// (masking.ExportText), and its fingerprint (masking.Fingerprint),
 	// which two magpies that mask alike share; "" when nothing is masked
 	MaskingSet   string `json:"maskingSet"`
 	MaskingPrint string `json:"maskingPrint"`
 	// the providers the user set to Send requests unmasked
-	// (provider.SkipsRedaction), listed in Settings › Privacy, each a way
+	// (provider.SkipsRedaction), listed in Settings › Privacy & Security, each a way
 	// to its editor, so the switch is found from where masking is
 	// (CrazyMouse_TT on X)
 	UnmaskedProviders []modelRef `json:"unmaskedProviders"`
@@ -828,6 +842,9 @@ type settingsJSON struct {
 	// its share) out of the config at the last sync: too old for it
 	// (before 0.163.0-alpha.8), or of no known version (codex_async.go)
 	CodexAsyncHeld []agent.CodexReader `json:"codexAsyncHeld,omitempty"`
+	// whether the Codex app read it then, whose own experiment can turn
+	// background compaction off in its threads (agent.CodexAsyncApp)
+	CodexAsyncApp bool `json:"codexAsyncApp,omitempty"`
 	// the keys this machine's Codex config has that Codex reads before
 	// Long conversations (model_context_window,
 	// model_auto_compact_token_limit; agent.CodexCompactHeld), written
@@ -880,10 +897,12 @@ type searchAPIJSON struct {
 	URL    string `json:"url,omitempty"`
 	Ready  bool   `json:"ready"`
 	// Keys is how many keys it has, Pick how a search picks among them
-	// (provider.SearchPick*), and Quota whether what each has left can be
-	// read (gateway.SearchQuotas)
+	// (provider.SearchPick*), Depth is Tavily's search depth mode
+	// (provider.SearchDepth*, #10799), and Quota whether what each has left
+	// can be read (gateway.SearchQuotas)
 	Keys  int    `json:"keys,omitempty"`
 	Pick  string `json:"pick,omitempty"`
+	Depth string `json:"depth,omitempty"`
 	Quota bool   `json:"quota,omitempty"`
 	// Off: switched off, kept but never asked (#2286)
 	Off bool `json:"off,omitempty"`
@@ -966,7 +985,7 @@ func searchState(s *settingsJSON) {
 		if !a.Off {
 			listed[a.Vendor] = true
 		}
-		j := searchAPIJSON{Vendor: a.Vendor, Name: a.Name(), URL: a.URL, Ready: a.Ready(), Keys: len(a.Keys()), Pick: a.Pick, Quota: gateway.CanReadSearchQuota(a), Off: a.Off, Mix: a.Mix, Gone: provider.SearchPluginGone(a.Vendor)}
+		j := searchAPIJSON{Vendor: a.Vendor, Name: a.Name(), URL: a.URL, Ready: a.Ready(), Keys: len(a.Keys()), Pick: a.Pick, Depth: a.Depth, Quota: gateway.CanReadSearchQuota(a), Off: a.Off, Mix: a.Mix, Gone: provider.SearchPluginGone(a.Vendor)}
 		if a.Key != "" {
 			j.Key = a.MaskedKey()
 		}
@@ -1061,18 +1080,8 @@ func tokensSize(n int) string {
 }
 
 // codexKeysText names Codex's config keys as the Long conversations row
-// shows them, each with its profile and value.
-func codexKeysText(hs []agent.CodexCompactHold) string {
-	var b []string
-	for _, h := range hs {
-		k := h.Key + " = " + h.Value
-		if h.Profile != "" {
-			k = "[profiles." + h.Profile + "] " + k
-		}
-		b = append(b, k)
-	}
-	return strings.Join(b, ", ")
-}
+// shows them, each with its profile and value (agent.CodexCompactKeysText).
+func codexKeysText(hs []agent.CodexCompactHold) string { return agent.CodexCompactKeysText(hs) }
 
 // codexWindowUnder is model's window when Long conversations' threshold
 // doesn't come below it, so Codex compacts at 90% of the window instead
@@ -1103,6 +1112,7 @@ func settingsState() settingsJSON {
 	s.Log = tilde(applog.Current())
 	s.Builtins = builtinsState()
 	s.UseForHidden, s.UseForBack = useForHidden(s.Settings, s.Builtins)
+	s.PrivacyGroups = privacyGroupsState(privacyLang(s.Lang))
 	s.PanelKeys = panelKeysState()
 	s.OnNetwork = gateway.OnNetwork()
 	s.InContainer = s.OnNetwork && gateway.InContainer()
@@ -1177,7 +1187,7 @@ func settingsState() settingsJSON {
 	}
 	s.CodexWarmed, s.ClaudeWarmed = latest(provider.CodexWarmed()), latest(provider.ClaudeWarmed())
 	s.CodexUsers, s.ClaudeUsers = loginUsers("codex"), loginUsers("claude")
-	s.CodexAsyncHeld = agent.CodexAsyncHeld()
+	s.CodexAsyncHeld, s.CodexAsyncApp = agent.CodexAsyncHeld(), agent.CodexAsyncApp()
 	s.CodexCompactKeys = codexKeysText(agent.CodexCompactHeld(""))
 	s.ClaudeCache = claudeCacheState()
 	s.ClaudeAttribution = agent.ClaudeAttribution("")
@@ -1239,19 +1249,29 @@ func settingsState() settingsJSON {
 	}
 	shownRefs(s.Settings, s.VisionModels)
 	shownRefs(s.Settings, s.TitleModels)
-	s.TranslateAuto, _ = translateAuto()
+	s.TranslateAuto, _ = translateAutoWith(s.VisionAuto)
 	s.TranslateMissing = translateMissing(s.Translate)
 	s.GroupDraftMissing = translateMissing(s.GroupDraft)
+	s.GroupDraftEfforts, s.GroupDraftEffortNow = draftEfforts(s.Settings, s.TranslateAuto)
 	shownRefs(s.Settings, s.MaskRouteModels)
 	searchState(&s)
 	s.ImageGenAuto, s.ImageGenModels, s.ImageGenMissing = gateway.AutoDrawer(), []modelRef{}, gateway.DrawerMissing()
+	drawersByProvider := map[string]map[string]bool{}
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
 		// those unticked in its editor left out, but the one picked here
 		// (321sssrt on X): a hidden pick still draws, and shows as picked
-		for _, m := range catalog.NewestFirst(gateway.Drawers(p)) {
+		ds := gateway.Drawers(p)
+		if len(ds) > 0 {
+			set := make(map[string]bool, len(ds))
+			for _, m := range ds {
+				set[m.ID] = true
+			}
+			drawersByProvider[p.ID] = set
+		}
+		for _, m := range catalog.NewestFirst(ds) {
 			if p.DrawerHidden(m.ID) && gateway.ListedDrawer(s.ImageGen) != p.ID+"/"+m.ID {
 				continue
 			}
@@ -1266,16 +1286,22 @@ func settingsState() settingsJSON {
 	// group picked here draws on its members in its routing's order. One
 	// of image models only isn't served to agents (jzw690 on X), so it is
 	// listed from the groups themselves
-	listed := map[string]bool{}
-	for _, e := range provider.Served() {
-		if e.Group != "" && gateway.GroupDraws(e.ID) {
-			listed[e.ID] = true
-			s.ImageGenModels = append(s.ImageGenModels, modelRef{ID: e.ID, Name: e.Name, PName: e.Group})
+	if len(drawersByProvider) > 0 {
+		groupDraws := gateway.GroupDrawsIn(drawersByProvider)
+		checked := map[string]bool{}
+		for _, e := range provider.Served() {
+			if e.Group == "" {
+				continue
+			}
+			checked[e.ID] = true
+			if groupDraws(e.ID) {
+				s.ImageGenModels = append(s.ImageGenModels, modelRef{ID: e.ID, Name: e.Name, PName: e.Group})
+			}
 		}
-	}
-	for _, g := range provider.Groups() {
-		if ref := g.Ref(); !g.Hidden && !g.Disabled && !listed[ref] && gateway.GroupDraws(ref) {
-			s.ImageGenModels = append(s.ImageGenModels, modelRef{ID: ref, Name: cmp.Or(g.Name, g.ID), PName: g.ID})
+		for _, g := range provider.Groups() {
+			if ref := g.Ref(); !g.Hidden && !g.Disabled && !checked[ref] && groupDraws(ref) {
+				s.ImageGenModels = append(s.ImageGenModels, modelRef{ID: ref, Name: cmp.Or(g.Name, g.ID), PName: g.ID})
+			}
 		}
 	}
 	shownRefs(s.Settings, s.ImageGenModels)
@@ -1297,8 +1323,8 @@ func settingsState() settingsJSON {
 		}
 	}
 	shownRefs(s.Settings, s.VideoGenModels)
-	s.SpeechToTextAuto, s.SpeechToTextMissing, s.SpeechToTextModels = gateway.FirstServing(catalog.ServesTranscription), gateway.AudioMissing(catalog.ServesTranscription), audioRefs(catalog.ServesTranscription, s.SpeechToText)
-	s.TextToSpeechAuto, s.TextToSpeechMissing, s.TextToSpeechModels = gateway.FirstServing(catalog.ServesSpeech), gateway.AudioMissing(catalog.ServesSpeech), audioRefs(catalog.ServesSpeech, s.TextToSpeech)
+	s.SpeechToTextAuto, s.SpeechToTextMissing, s.SpeechToTextModels = audioSettings(catalog.ServesTranscription, s.SpeechToText)
+	s.TextToSpeechAuto, s.TextToSpeechMissing, s.TextToSpeechModels = audioSettings(catalog.ServesSpeech, s.TextToSpeech)
 	shownRefs(s.Settings, s.SpeechToTextModels)
 	shownRefs(s.Settings, s.TextToSpeechModels)
 	// the Codex subagents row's warning: magpie's multi-agent V1 doesn't reach
@@ -1434,7 +1460,7 @@ func staticSum(name string, root bool) (sum [32]byte, page []byte, ok bool) {
 		if err != nil {
 			return sum, nil, false
 		}
-		page = versionedPage(b)
+		page = servedPage(b)
 		sum = sha256.Sum256(page)
 	} else {
 		// hashed as it is read: ReadFile copied each file whole, ~10 MB
@@ -1463,6 +1489,48 @@ var staticSums sync.Map
 type staticFile struct {
 	sum  [32]byte
 	page []byte
+}
+
+// servedPage is the page as it is served: versionedPage's, with an import
+// map that names each of the UI's scripts by its content's hash too.
+func servedPage(page []byte) []byte {
+	page = versionedPage(page)
+	m := moduleMap()
+	at := bytes.Index(page, []byte("<script"))
+	if m == nil || at < 0 {
+		return page
+	}
+	tag := append(append([]byte(`<script type="importmap">`), m...), "</script>\n"...)
+	return append(page[:at:at], append(tag, page[at:]...)...)
+}
+
+// moduleMap is the page's import map: every script of the UI's, a module
+// it imports (import("./appearance.js")) included, by the address with its
+// content's hash, which revalidated has a browser keep for good. By their
+// bare names, the ~40 modules drawing Settings' rows were each asked for
+// again at every load, after the settings, a round trip apiece: on a link
+// to magpie web a tab's labels showed tenths of a second before their
+// switches and pickers (chen on Discord). A browser without import maps
+// asks for the bare names, as before.
+func moduleMap() []byte {
+	imports := map[string]string{}
+	fs.WalkDir(staticFS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".js") {
+			return nil
+		}
+		if sum, _, ok := staticSum(p, false); ok {
+			imports["./"+p] = "./" + p + "?v=" + hex.EncodeToString(sum[:6])
+		}
+		return nil
+	})
+	if len(imports) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(map[string]any{"imports": imports})
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 func versionedPage(page []byte) []byte {
@@ -1504,7 +1572,8 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	pluginPageRoutes(mux, isWeb(w))
 	powerMeterRoutes(mux)
 	feedbackRoutes(mux)
-	appearanceRoutes(mux)
+	appearanceRoutes(mux, w)
+	theSkydive.routes(mux, w)
 	// the app's page closed or hidden: what its pages keep goes soon
 	// (awayPage); a write of nothing, so held's Changed passes it by
 	mux.HandleFunc("POST /api/page-away", func(rw http.ResponseWriter, r *http.Request) {
@@ -1515,6 +1584,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// they came only with the settings, so the tabs showed English first
 	mux.HandleFunc("GET /boot.js", func(rw http.ResponseWriter, r *http.Request) {
 		s := settings.Load()
+		if isWeb(w) && s.WallpaperDir != "" && !s.WallpaperOff {
+			rotateWallpaperDir()
+			s = settings.Load()
+		}
 		// and the text size, which the Mac's header measures against the
 		// traffic lights
 		boot := map[string]any{"lang": s.Lang, "theme": s.Theme, "textSize": s.TextSize, "web": isWeb(w)}
@@ -1603,6 +1676,11 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if !isWeb(w) && !webkitPlaysVideo() {
 			boot["noVideo"] = true
 		}
+		// and whether it is a window Skydive works in (skydive.go), so its
+		// page is there from the first paint, or never
+		if theSkydive.here(w) != nil {
+			boot["skydive"] = true
+		}
 		// and whether it is a gateway's page alone (gatewaymode.go), so the
 		// pages left out never show
 		if on, why := gatewayMode(ownWeb(w)); on {
@@ -1679,8 +1757,11 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		out = append(out, markBoot(markOf(s))...)
 		if css := lookCSS(s); css != "" {
 			c, _ := json.Marshal(css)
+			// Resolve the wallpaper URL against document.baseURI so var(--ground)
+			// and var(--frost) work in stylesheets under plugins/<name>/ too,
+			// while still honoring subpath mounts like /magpie/ (chen on Discord).
 			out = append(out, `(function(){var e=document.createElement("style");e.id="lookCSS";e.textContent=`...)
-			out = append(append(out, c...), ";document.head.appendChild(e)})();\n"...)
+			out = append(append(out, c...), `;if(e.textContent.indexOf('url("api/appearance/wallpaper')>=0)e.textContent=e.textContent.replace(/url\("api\/appearance\/wallpaper/g,function(){return 'url("'+new URL("api/appearance/wallpaper",document.baseURI).href});document.head.appendChild(e)})();`+"\n"...)
 		}
 		if _, ok := boot["timeZone"]; ok {
 			if js, err := fs.ReadFile(staticFS(), "tzshim.js"); err == nil {
@@ -1785,6 +1866,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	mux.HandleFunc("GET /api/agents/cli", func(rw http.ResponseWriter, r *http.Request) {
 		clis, pending := agent.CLIs(3 * time.Second)
 		writeJSON(rw, map[string]any{"agents": clis, "pending": pending})
+	})
+	// the updates of agents' CLIs running now, by agent id: the command,
+	// the last line it printed and for how long, which a row being
+	// updated asks every second (pota on Discord)
+	mux.HandleFunc("GET /api/agents/cli/running", func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, agent.UpdatesRunning())
 	})
 	// the agents magpie knows that aren't here, with their vendors' install
 	// commands to copy and the package manager found on this machine (#4122)
@@ -2208,6 +2295,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		if (in.Dock != cur.Dock || in.DockWindow != cur.DockWindow || in.DockNever != cur.DockNever) && onDock != nil {
 			onDock(in)
+		}
+		// the bird showing requests in flight, or not, from now
+		if in.TrayNoActivity != cur.TrayNoActivity && onTrayBusy != nil {
+			onTrayBusy()
 		}
 		// the cards the menu bar shows, any of them (TrayUsage is only the first),
 		// how often, with their logos or not (Claude's or Anthropic's), beside the bird or not, as
@@ -2844,6 +2935,26 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// an agent's own masking (settings.AgentRedact, rgb_cn on X): Mode
+	// follow, on or off, as a gateway key's (access.RedactFor has the
+	// order)
+	mux.HandleFunc("POST /api/settings/agent-redact", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Agent, Mode string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		a, err := agent.Find(in.Agent)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := access.SetAgentRedact(a.ListsFor(), in.Mode); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// takes out of Codex's config the keys it reads before Long
 	// conversations (agent.CodexCompactHeld), on the user's click
 	mux.HandleFunc("POST /api/settings/codex-compact-held/drop", func(rw http.ResponseWriter, r *http.Request) {
@@ -3087,6 +3198,20 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// OpenAI's Daybreak on a ChatGPT account's requests: "" as each asks,
+	// "on" or "off" (IcyLiqu1d on X)
+	mux.HandleFunc("POST /api/settings/codex-daybreak", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Daybreak string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := provider.SetCodexDaybreak(in.Daybreak); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// what Codex opens in from its Agents row menu: "", "app" or
 	// "terminal" (Yink88564391 on X)
 	mux.HandleFunc("POST /api/settings/codex-open", func(rw http.ResponseWriter, r *http.Request) {
@@ -3261,6 +3386,29 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			}
 		}
 		if err := provider.SetCodexCreditsMode(in.User, mode); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// whether a plugin's account spends its vendor's wallet past its plan
+	// (Open Design's), the Usage card's Use wallet balance, off unless
+	// turned on (provider.SetSpendsWallet)
+	mux.HandleFunc("POST /api/settings/plugin-wallet", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Wallet string
+			User   string
+			On     bool
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if !provider.WalletPastPlan(in.Wallet) || strings.TrimSpace(in.User) == "" {
+			fail(rw, fmt.Errorf("which account?"))
+			return
+		}
+		if err := provider.SetSpendsWallet(in.Wallet, in.User, in.On); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -4130,11 +4278,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// #2845)
 	mux.HandleFunc("POST /api/settings/search-api", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Vendor, Key, URL, Pick string
-			Remove                 bool
-			On                     *bool
-			Arrange                []string
-			Mix                    []string
+			Vendor, Key, Pick, Depth string
+			URL                      *string
+			Remove                   bool
+			On                       *bool
+			Arrange                  []string
+			Mix                      []string
 			// Append: the keys typed for an API added before go after its
 			// own, which stay, rather than in their place
 			Append bool
@@ -4142,6 +4291,17 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
 			return
+		}
+		// an omitted url keeps the saved base URL (pick/depth updates); an
+		// explicit empty url ("") resets it to the vendor's own
+		vendor := strings.ToLower(strings.TrimSpace(in.Vendor))
+		urlVal := ""
+		if in.URL != nil {
+			urlVal = *in.URL
+		} else if as := provider.StoredSearchAPIs(); len(as) > 0 {
+			if i := slices.IndexFunc(as, func(a provider.SearchAPI) bool { return a.Vendor == vendor }); i >= 0 {
+				urlVal = as[i].URL
+			}
 		}
 		var err error
 		switch {
@@ -4153,12 +4313,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			err = provider.RemoveSearchAPI(in.Vendor)
 		case in.On != nil:
 			err = provider.SwitchSearchAPI(in.Vendor, *in.On)
-		case in.Append && in.Key != "" && slices.ContainsFunc(provider.StoredSearchAPIs(), func(a provider.SearchAPI) bool { return a.Vendor == in.Vendor }):
-			if err = provider.SetSearchAPI(provider.SearchAPI{Vendor: in.Vendor, URL: in.URL, Pick: in.Pick}); err == nil {
-				_, _, err = provider.AddSearchKeys(in.Vendor, in.Key)
+		case in.Append && in.Key != "" && slices.ContainsFunc(provider.StoredSearchAPIs(), func(a provider.SearchAPI) bool { return a.Vendor == vendor }):
+			if err = provider.SetSearchAPI(provider.SearchAPI{Vendor: in.Vendor, URL: urlVal, Pick: in.Pick, Depth: in.Depth}); err == nil {
+				_, _, err = provider.AddSearchKeys(vendor, in.Key)
 			}
 		default:
-			err = provider.SetSearchAPI(provider.SearchAPI{Vendor: in.Vendor, Key: in.Key, URL: in.URL, Pick: in.Pick})
+			err = provider.SetSearchAPI(provider.SearchAPI{Vendor: in.Vendor, Key: in.Key, URL: urlVal, Pick: in.Pick, Depth: in.Depth})
 		}
 		if err != nil {
 			fail(rw, err)
@@ -4575,7 +4735,7 @@ func state() stateJSON {
 			aj.TwinCode = true
 		}
 		if a.Telemetry != nil {
-			// Settings › Privacy's switch for every agent reaches one
+			// Settings › Privacy & Security's switch for every agent reaches one
 			// found since as it is seen
 			all := agent.TelemetryAllOff()
 			var allErr error
@@ -4637,6 +4797,7 @@ func state() stateJSON {
 		}
 	}
 	s.Recovered = lastgood.Recovered()
+	s.NetFS = netfsMounts()
 	return s
 }
 
@@ -4742,16 +4903,57 @@ func writeSame(rw http.ResponseWriter, r *http.Request, write func(w io.Writer) 
 	return tag
 }
 
-// sentRows is each row's hash in the last few lists writeJSONRows sent, by
+// jsonRows is a list writeJSONRows writes, a row at a time.
+type jsonRows interface {
+	Len() int
+	// Sum tells row i's JSON from another's: rows of one sum are written
+	// alike. The error is what Marshal says of a row it can't write.
+	Sum(i int) (uint64, error)
+	// Row is row i for the encoder, a pointer good until the next call.
+	Row(i int) any
+}
+
+// sentRows is each row's sum in the last few lists writeJSONRows sent, by
 // the answer's tag, oldest first: a few, for a window and a browser tab or
 // two asking at once.
 var sentRows struct {
 	sync.Mutex
 	tags []string
-	rows map[string][][16]byte
+	rows map[string][]uint64
 }
 
 const sentRowsKept = 4
+
+// rowFinder finds where a row of sum s is in was, the list the page has;
+// -1 when it isn't there. Rows keep their order, so it is looked for at
+// next, right after the row before, then in the rest: a poll has a row or
+// two that aren't at next, and a map of every row, made for them, was
+// ~1 MB. More than a few, as after a sort by something else, get the map.
+func rowFinder(was []uint64) func(s uint64, next int) int {
+	var at map[uint64]int32
+	far := 0
+	return func(s uint64, next int) int {
+		if next < len(was) && was[next] == s {
+			return next
+		}
+		if far++; far <= 64 {
+			if j := slices.Index(was[next:], s); j >= 0 {
+				return next + j
+			}
+			return slices.Index(was[:next], s)
+		}
+		if at == nil {
+			at = make(map[uint64]int32, len(was))
+			for j := len(was) - 1; j >= 0; j-- {
+				at[was[j]] = int32(j)
+			}
+		}
+		if j, ok := at[s]; ok {
+			return int(j)
+		}
+		return -1
+	}
+}
 
 // writeJSONRows is writeJSONSame for an answer that is a long list, key,
 // beside the fields of rest: one asked with the tag of a list sent before
@@ -4761,14 +4963,13 @@ const sentRowsKept = 4
 // session's row changes every poll, and the Sessions tab read all ~5000
 // rows (~8 MB) again for it.
 //
-// The answer is never held whole. A first pass encodes each row into one
-// small buffer, for its hash and the answer's tag; what is sent is
-// encoded again, straight to rw, and in a delta only the rows the page
-// hasn't got. The whole answer, built in a buffer to hash and send, was
-// 25 MB of a warm start's 183 MB live heap over a full history (16,600
-// sessions), kept between polls and grown again by each (#2278).
+// The answer is never held whole: built in a buffer to hash and send, it
+// was 25 MB of a warm start's 183 MB live heap over a full history (16,600
+// sessions), kept between polls and grown again by each (#2278). A first
+// pass takes each row's sum, for the delta and the answer's tag, and only
+// a row that is sent is made and encoded.
 // It returns the tag, or "" when a row could not be encoded.
-func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, rows []T, rest any) string {
+func writeJSONRows(rw http.ResponseWriter, r *http.Request, key string, rows jsonRows, rest any) string {
 	tail, err := json.Marshal(rest)
 	if err != nil {
 		fail(rw, err)
@@ -4783,34 +4984,21 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 		end = append(end, '}')
 	}
 	end = append(end, '\n')
-	var row bytes.Buffer
-	enc := json.NewEncoder(&row)
-	// encode is row i as Marshal gives it: Encode ends it with a newline.
-	// It is handed a pointer: rows[i] as an any was a copy of the row
-	// allocated for each row of each poll, ~2.7 MB a Sessions poll.
-	encode := func(i int) ([]byte, error) {
-		row.Reset()
-		if err := enc.Encode(&rows[i]); err != nil {
-			return nil, err
-		}
-		return row.Bytes()[:row.Len()-1], nil
-	}
 	whole := sha256.New()
 	whole.Write(head)
-	sums := make([][16]byte, len(rows))
-	for i := range rows {
-		b, err := encode(i)
-		if err != nil {
+	sums := make([]uint64, rows.Len())
+	block := make([]byte, 0, 1<<10)
+	for i := range sums {
+		if sums[i], err = rows.Sum(i); err != nil {
 			fail(rw, err)
 			return ""
 		}
-		if i > 0 {
-			whole.Write([]byte{','})
+		if block = binary.LittleEndian.AppendUint64(block, sums[i]); len(block) == cap(block) {
+			whole.Write(block)
+			block = block[:0]
 		}
-		whole.Write(b)
-		sum := sha256.Sum256(b)
-		sums[i] = [16]byte(sum[:16])
 	}
+	whole.Write(block)
 	whole.Write(end)
 	tag := hex.EncodeToString(whole.Sum(nil)[:16])
 	rw.Header().Set("X-Magpie-Tag", tag)
@@ -4824,7 +5012,7 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 	was, ok := sentRows.rows[had]
 	if _, kept := sentRows.rows[tag]; !kept {
 		if sentRows.rows == nil {
-			sentRows.rows = map[string][][16]byte{}
+			sentRows.rows = map[string][]uint64{}
 		}
 		if len(sentRows.tags) == sentRowsKept {
 			delete(sentRows.rows, sentRows.tags[0])
@@ -4846,21 +5034,25 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 		first = false
 		out.Write(b)
 	}
+	var row bytes.Buffer
+	enc := json.NewEncoder(&row)
+	// send is row i as Marshal gives it: Encode ends it with a newline
+	send := func(i int) bool {
+		row.Reset()
+		if enc.Encode(rows.Row(i)) != nil {
+			return false // its sum said it could be: nothing else changes a row
+		}
+		item(row.Bytes()[:row.Len()-1])
+		return true
+	}
 	if !ok || had == "" {
-		for i := range rows {
-			b, err := encode(i)
-			if err != nil {
-				// the first pass encoded it: nothing else changes a row
+		for i := range sums {
+			if !send(i) {
 				return tag
 			}
-			item(b)
 		}
 		out.Write(end)
 		return tag
-	}
-	at := make(map[[16]byte][]int, len(was))
-	for j, s := range was {
-		at[s] = append(at[s], j)
 	}
 	rw.Header().Set("X-Magpie-Delta", key)
 	from, n := 0, 0
@@ -4870,25 +5062,21 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 		}
 		n = 0
 	}
+	next, find := 0, rowFinder(was)
 	for i, s := range sums {
-		js := at[s]
-		if len(js) == 0 {
+		j := find(s, next)
+		if j < 0 {
 			run()
-			b, err := encode(i)
-			if err != nil {
+			if !send(i) {
 				return tag
 			}
-			item(b)
 			continue
 		}
-		j := js[0]
-		at[s] = js[1:]
-		if n > 0 && j == from+n {
-			n++
-			continue
+		if n == 0 || j != next {
+			run()
+			from = j
 		}
-		run()
-		from, n = j, 1
+		n, next = n+1, j+1
 	}
 	run()
 	out.Write(end)
@@ -4948,6 +5136,16 @@ func fail(rw http.ResponseWriter, err error) {
 	if errors.As(err, &cut) {
 		out["code"], out["said"], out["limit"] = "too_large", tooLargeSaid, sizeName(cut.Limit)
 	}
+	// a plugin version an advisory calls malware, or one that couldn't be
+	// checked, said in the reader's language (Stephen_Liam_ on X)
+	var mal *plugin.MalwareError
+	if errors.As(err, &mal) {
+		out["code"], out["said"], out["name"], out["v"], out["url"] = "malware", malwareSaid, mal.Package, mal.Version, mal.URL
+	}
+	var unchecked *plugin.AdvisoryUnknownError
+	if errors.As(err, &unchecked) {
+		out["code"], out["said"], out["name"], out["v"] = "advisory_unknown", advisoryUnknownSaid, unchecked.Package, unchecked.Version
+	}
 	var unavailable *agent.RuntimeUnavailableError
 	if errors.As(err, &unavailable) {
 		out["code"] = "runtime_unavailable"
@@ -4990,6 +5188,12 @@ func fail(rw http.ResponseWriter, err error) {
 	var agyRunning *provider.AgyRunning
 	if errors.As(err, &agyRunning) {
 		out["code"], out["said"], out["pids"], out["plugin"] = "agy_running", agyRunningSaid(*agyRunning), joinPIDs(append(slices.Clone(agyRunning.PIDs), agyRunning.Plugin...)), joinPIDs(agyRunning.Plugin)
+	}
+	// a Take over of a project's own skill turned down (git keeps it,
+	// the library has another by its name): why, in the reader's language
+	var refused *library.TakeOverRefused
+	if errors.As(err, &refused) {
+		out["code"], out["said"], out["name"] = "take_over", refused.Said, refused.Name
 	}
 	var agyTurn *provider.AgyTurnError
 	if errors.As(err, &agyTurn) {
@@ -5066,6 +5270,12 @@ func fail(rw http.ResponseWriter, err error) {
 	var un *agent.UninstallError
 	if errors.As(err, &un) {
 		out["code"], out["command"], out["output"] = "uninstall_failed", un.Command, un.Output
+	}
+	// an update whose command failed or left the CLI as it was: what it
+	// printed, for the row's Details
+	var up *agent.UpdateError
+	if errors.As(err, &up) {
+		out["code"], out["command"], out["output"] = "update_failed", up.Command, up.Output
 	}
 	// a bun this Windows or processor can't run at all: said, with what
 	// to do, in the reader's language (zgcwkj on Discord)
@@ -5249,6 +5459,14 @@ var unreachableSaid = map[bool]string{
 const (
 	optionsTooLargeSaid = "A plugin's options can be at most {limit}, and these are more"
 	tooLargeSaid        = "This is more than magpie takes at once ({limit} at most)"
+)
+
+// malwareSaid and advisoryUnknownSaid are what the page says for a plugin
+// version refused as malware and for one the advisories couldn't be read
+// for: i18n.js keys, with {name} and {v} from the reply
+const (
+	malwareSaid         = "{name} v{v} is flagged as malware, so magpie won't install it or switch it on. Treat a computer that installed or ran it as compromised: change its keys and passwords from another computer"
+	advisoryUnknownSaid = "Couldn't check {name} v{v} against the malware advisories, so it wasn't installed. Try again when npm or GitHub can be reached"
 )
 
 // sizeName is n bytes as a limit is said: 64 KiB, 1 MiB.

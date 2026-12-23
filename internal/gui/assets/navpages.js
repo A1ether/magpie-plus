@@ -12,7 +12,7 @@ import "./guideback.js";
 import "./usefor.js"; // the row over these, drawn with them
 const navPagesOf = (nav) => [...nav.querySelectorAll(":scope > button[data-view]")]
   .filter((b) => !gatewayHides(b.dataset.view) && !featureHides(b))
-  .map((b) => ({ v: b.dataset.view, name: (b.querySelector("span[data-t]") || b.querySelector("span"))?.textContent || b.textContent.trim(), plugin: "pluginPage" in b.dataset }));
+  .map((b) => ({ v: b.dataset.view, name: (b.querySelector(":scope > span[data-t]") || b.querySelector(":scope > span"))?.textContent || b.textContent.trim(), plugin: "pluginPage" in b.dataset }));
 
 function navPagesSave(k, list) {
   try {
@@ -21,7 +21,6 @@ function navPagesSave(k, list) {
   } catch { /* not kept */ }
   navHides();
   if (offView(view) !== view) show(offView(view));
-  else if (!sideNav()) slide($("#nav"), "nav");
   navSubsAt = "";
   navSubs();
   window.renderNavPages();

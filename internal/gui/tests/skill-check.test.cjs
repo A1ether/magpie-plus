@@ -6,7 +6,9 @@
 // What only is of note stays folded. A source's picks carry a tag that
 // shows its findings under the row without ticking it. A market card's
 // Add checks first: a skill that warns opens its sheet with the findings
-// instead of being added, a clean one is added at once. Every language,
+// instead of being added, a clean one is added at once (the list and the
+// source's picks are the tab's "In the library" part, the market its
+// Discover). Every language,
 // Chromium and WebKit, 520 wide. No backend: the API is faked
 // here, the findings as library.ScanSkill gives them for
 // internal/skillscan's testdata.
@@ -108,6 +110,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", serve(lang, calls));
       await page.addInitScript(() => {
         localStorage.setItem("magpie.libTab", "skills");
+        localStorage.setItem("magpie.skillPart", "library");
         window.__opened = [];
         window.open = (u) => { window.__opened.push(u); return null; };
       });
@@ -156,6 +159,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await notes.click();
       assert.equal(await scan.locator(".lib-scanitem:not(.warn)").isVisible(), true);
       assert.equal(await sideways(), false, "the findings run past the dialog");
+      // on a phone's width too the findings and the file take the sheet's
+      // width, no more and no less
+      await page.setViewportSize({ width: 360, height: 760 });
+      assert.deepEqual(await ed.locator(".ebody").evaluate((b) => {
+        const s = getComputedStyle(b), w = b.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+        return [...b.querySelectorAll(":scope > .lib-scan, :scope > .lib-scanbox, :scope > .lib-skillbody")].filter((e) => Math.abs(e.getBoundingClientRect().width - w) > 1)
+          .map((e) => `${e.className}: ${Math.round(e.getBoundingClientRect().width)}px in ${w}`);
+      }), []);
+      await page.setViewportSize({ width: 520, height: 760 });
       // a finding's place opens that file
       await scan.locator(".lib-scanat", { hasText: ".bin/setup.sh:2" }).click();
       await page.waitForFunction(() => document.querySelector("#modal .lib-filepick")?.textContent.includes(".bin/setup.sh"));
@@ -200,8 +212,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await ptag.click();
       await under.waitFor({ state: "detached" });
 
-      // a market repository's picker: warning tags show the false-positive
-      // reminder and feedback link right away, before any tag is clicked
+      // a market repository's picker, in the tab's Discover part: warning
+      // tags show the false-positive reminder and feedback link right away,
+      // before any tag is clicked
+      await view.locator('.lib-skillparts .opt[data-seg="discover"]').click();
+      await view.locator('.mk[data-market="skills"]').waitFor();
+      assert.equal(await row("dash").count(), 0, "the library's list beside the market");
       await view.locator('.mk[data-market="skills"] .mk-card[data-id="repo:acme/pack"]').click();
       const repo = page.locator("#modal .mk-reposheet");
       const rtag = repo.locator(".lib-pick", { hasText: "dash" }).locator(".lib-scantag");

@@ -26,6 +26,7 @@ import (
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/pluginrt"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
@@ -41,14 +42,6 @@ type sessionJSON struct {
 	// Via: the models the gateway sent its calls to, at the reasoning
 	// each was asked for, when it went through magpie
 	Via []usage.Via `json:"via,omitempty"`
-}
-
-type sessionsJSON struct {
-	Sessions []sessionJSON `json:"sessions"`
-	// Terminal is set where magpie can open Terminal on the session: the
-	// Mac app, not a browser tab that may be on another computer.
-	Terminal bool     `json:"terminal"`
-	Dirs     []string `json:"dirs"` // where they were read from
 }
 
 // gatewayExternal is a gateway session without its days: a list, a manage
@@ -73,18 +66,6 @@ func gatewayListed(g usage.GatewaySession, title func(agent, id string) string) 
 	e := gatewayExternal(g)
 	e.Title = title(g.Agent, g.ID)
 	return e
-}
-
-// listedExternal are the gateway's sessions a list of n rows can show:
-// those native doesn't hold (nativeKeys), as listedGateway keeps them and
-// gatewayListed makes them, newest first as EachGatewaySession gives them,
-// and no more than n, as a merge with the natives shows the newest n at
-// most. Each of ~10k gateway sessions past the natives' cap was copied
-// three times on every poll while a session grew, ~20 MB of a poll's
-// ~150 MB, and each was looked for in the store of what was asked
-// (GatewayTitler).
-func listedExternal(nativeKeys map[string]bool, n int) []sessions.ExternalSession {
-	return usage.ListedGateway(nativeKeys, n)
 }
 
 func gatewaySession(g usage.GatewaySession) sessions.Session {
@@ -114,18 +95,17 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			agents[a.ID] = a
 			drawn.WriteString(a.ID + "\x00" + a.Shared + "\x00" + a.Icon + "\x00")
 		}
-		out := sessionsJSON{Sessions: []sessionJSON{}, Terminal: terminalHere() && !isWeb(w),
-			Dirs: []string{}}
+		dirs := []string{}
 		for _, d := range sessions.Dirs() {
-			out.Dirs = append(out.Dirs, tilde(d))
-			drawn.WriteString("\x01" + out.Dirs[len(out.Dirs)-1])
+			dirs = append(dirs, tilde(d))
+			drawn.WriteString("\x01" + dirs[len(dirs)-1])
 		}
 		// the page has this very answer when the listing, the usage log,
 		// the aliases and the agents are what they were when it was sent:
 		// told so without the rows being made, encoded and hashed again,
 		// ~60% of an unchanged poll's ~22 MB over ~17k real sessions
 		logV, logKnown := usage.LogVersion()
-		now := listTag{log: logV, drawn: drawn.String(), names: provider.UsageNamesKey() + sessions.HiddenStamp()}
+		now := listTag{log: logV, drawn: drawn.String(), names: provider.UsageNamesKey() + sessions.HiddenStamp(), effort: codexEffortHas(usage.All)}
 		made := -1
 		listTags.Lock()
 		if t, ok := listTags.m[n]; ok && logKnown && t.same(now) && r.Header.Get("X-Magpie-Had") == t.tag {
@@ -141,60 +121,15 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		}
 		// an uninstalled agent's rows that were taken off the list
 		list = sessions.ForgottenOut(list)
-		nativeKeys := make(map[string]bool, len(list))
-		for _, s := range list {
-			// its copies' and subagents' ids among them
-			for _, k := range sessions.GatewayKeys(s) {
-				nativeKeys[k] = true
-			}
-		}
-		ext := listedExternal(nativeKeys, n)
-		// made to size: up to sessions.All rows, grown by append each poll
-		// was copied through every size on the way, ~140 MB of eight (#2278).
-		// The rows are made from the list and the gateway's sessions as
-		// they merge, not from a merged copy of the list.
-		out.Sessions = make([]sessionJSON, 0, min(n, len(list)+len(ext)))
-		codex := false
-		sessions.EachMerged(list, ext, func(s *sessions.Session) bool {
-			if len(out.Sessions) == n {
-				return false
-			}
-			codex = codex || s.Agent == "codex"
-			out.Sessions = append(out.Sessions, sessionJSON{Session: *s})
-			return true
-		})
-		var modelEffort map[string][]sessions.ModelEffort
-		if codex {
-			modelEffort = usage.CodexModelEffort(usage.All)
-		}
-		since := time.Now()
-		for i := range out.Sessions {
-			s := &out.Sessions[i].Session
-			addCodexModelEffort(s, modelEffort)
-			if !s.Start.IsZero() && s.Start.Before(since) {
-				since = s.Start
-			}
-		}
-		vias := usage.Vias(since.Add(-time.Minute))
-		for i := range out.Sessions {
-			j := &out.Sessions[i]
-			s := j.Session
-			// drawn as the agent it ran in: Claude Desktop's Code tab's
-			// sessions are in Claude Code's folder (Session.App)
-			j.Name, j.Icon, j.Via = s.Agent, "generic", viaOf(vias, s)
-			// plain claude's or claude-magpie's, by where its last turn went
-			sessions.ClaudeSide(&j.Session, usage.LastVia(j.Via))
-			if a, ok := agents[cmp.Or(s.App, s.Agent)]; ok {
-				j.Name, j.Icon = a.Shared, a.Icon
-			}
-			j.Name = wslName(j.Name, s)
-			j.Path = tilde(j.Path)
-		}
+		rows := newListRows(list, n, agents)
 		listsRowed.Add(1)
-		tag := writeJSONRows(rw, r, "sessions", out.Sessions, struct {
+		tag := writeJSONRows(rw, r, "sessions", rows, struct {
+			// Terminal is set where magpie can open Terminal on the
+			// session: the Mac app, not a browser tab that may be on
+			// another computer.
 			Terminal bool     `json:"terminal"`
-			Dirs     []string `json:"dirs"`
-		}{out.Terminal, out.Dirs})
+			Dirs     []string `json:"dirs"` // where they were read from
+		}{terminalHere() && !isWeb(w), dirs})
 		if tag != "" && logKnown {
 			now.made, now.tag = made, tag
 			listTags.Lock()
@@ -280,7 +215,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		if s.Agent == "codex" {
-			addCodexModelEffort(&s, usage.CodexModelEffort(usage.All))
+			addCodexModelEffort(&s, codexEffortNow(usage.All))
 		}
 		j := sessionJSON{Session: s, Name: s.Agent, Icon: "generic"}
 		for _, a := range looksAll() {
@@ -719,11 +654,14 @@ type listTag struct {
 	log   uint64 // usage.LogVersion
 	drawn string // the agents' names and icons, and the folders
 	names string // usage aliases and found groups' public ids
-	tag   string
+	// Codex's effort was kept: an answer made while its first was built
+	// went without it (codexEffortNow), and the next has it
+	effort bool
+	tag    string
 }
 
 func (t listTag) same(u listTag) bool {
-	return t.log == u.log && t.drawn == u.drawn && t.names == u.names
+	return t.log == u.log && t.drawn == u.drawn && t.names == u.names && t.effort == u.effort
 }
 
 // sameStats is whether a and b would be sent the same: a read again
@@ -795,7 +733,7 @@ func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd string)
 				period = p
 			}
 		}
-		effort = usage.CodexModelEffort(period)
+		effort = codexEffortNow(period)
 	}
 	body := k.body
 	if body == nil || reflect.ValueOf(effort).UnsafePointer() != reflect.ValueOf(k.effort).UnsafePointer() {
@@ -1131,16 +1069,39 @@ func warmStart() {
 // The last is Codex's per-thread effort, when there are Codex sessions: a
 // first Codex page after a start read it from the whole ledger while it
 // waited (#2776), and every later ask is answered from what it kept.
+//
+// Each is for a page the window shows: the stats and Codex's effort for
+// Sessions and Usage › Sessions, the requests for Usage. With both
+// built-ins off there is nothing to warm (royce on Discord: every
+// built-in off, ~500 MB). With a 250k-row ledger the warm-up for pages
+// nobody could open took magpie to a 374 MB peak footprint and held
+// 145 MB two minutes after the start; without it, 121 MB and 79 MB.
+// Turned on later, a page's first ask reads what it needs.
 func warmSteps() []func() {
-	return []func(){
-		func() { warmStats(0, 30) },
-		func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) },
-		func() {
+	sess, use := pageShown("sessions"), pageShown("usage")
+	var steps []func()
+	if sess || use {
+		steps = append(steps, func() { warmStats(0, 30) })
+	}
+	if use {
+		steps = append(steps, func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) })
+	}
+	if sess || use {
+		steps = append(steps, func() {
 			if slices.ContainsFunc(statsFor(0).Keys, func(k string) bool { return strings.HasPrefix(k, "codex:") }) {
 				underTightGC(warmCodexEffort)
 			}
-		},
+		})
 	}
+	return steps
+}
+
+// pageShown is whether the built-in plugin id is on, so the window shows
+// its page: before the runtime's first Refresh, every one is. A var for
+// tests.
+var pageShown = func(id string) bool {
+	rt := pluginrt.Running()
+	return rt == nil || rt.Active(id)
 }
 
 // warmCodexEffort reads what the Sessions page's Codex rows ask for.
@@ -1212,6 +1173,12 @@ func coldTurn(h http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			t.Stop()
+		}
+		// a range picked while this one waited stops its reads (the page's
+		// rangeSignal): a turn that came as the reader went, the two ready
+		// at once, isn't spent reading for nobody
+		if r.Context().Err() != nil {
+			return
 		}
 		h(rw, r)
 	}

@@ -25,8 +25,13 @@ import (
 // the provider's other keys; every other provider serves as before. The
 // models the agent sees are its usual ones. The native route takes the
 // account itself (nativeAgentAccount).
+//
+// It is also where a request's masking is settled (agentRedacted): the
+// key's own and its agent's, before the native route goes its way, so
+// every route reads the one Identity.Redact.
 func agentHeld(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = agentRedacted(r)
 		if strings.HasPrefix(r.URL.Path, NativePath) {
 			next.ServeHTTP(w, r)
 			return
@@ -43,6 +48,33 @@ func agentHeld(next http.Handler) http.Handler {
 		who := access.Caller(ctx).HeldToAgent(agent, set)
 		next.ServeHTTP(w, r.WithContext(access.WithIdentity(ctx, who)))
 	})
+}
+
+// agentRedacted is r with its masking settled from its key's and its
+// agent's own (access.RedactFor has the order; rgb_cn on X: one agent
+// masked, another not), r itself when that changes nothing. The agent is
+// the one usage counts r as (callerOf), by the id its lists are kept by,
+// so a Claude Code config folder and a WSL distro's agent are masked as
+// the agent's page sets. magpie's own asks made while serving r (search,
+// image descriptions, a routing group's classifier and decision models)
+// keep r's context, so they are masked as r is.
+func agentRedacted(r *http.Request) *http.Request {
+	who := access.Caller(r.Context())
+	if who.Redact == access.RedactOn {
+		return r // nothing masks more
+	}
+	c := callerOf(r)
+	mode := access.AgentRedact(c.agent)
+	if mode == "" {
+		return r
+	}
+	own := (who.KeyID == "" || who.Default) && c.via == "" && ownComputer(r)
+	v := access.RedactFor(who.Redact, mode, own)
+	if v == who.Redact {
+		return r
+	}
+	who.Redact = v
+	return r.WithContext(access.WithIdentity(r.Context(), who))
 }
 
 // OwnAgent is the agent magpie's own requests are held as (nb5p on
@@ -152,6 +184,17 @@ func ownAsked(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// ownCall says r is a request magpie makes of its own rather than an
+// agent's: one held as OwnAgent, or one made in process for an agent's
+// request, a review and an advisor's too, which goes as that agent. An
+// agent's request another magpie passed on is that agent's (ruleAgentOf),
+// though a User-Agent of magpie's sent it here. An image read or a search
+// made there for an agent's request comes as the agent's, and can't be
+// told from it.
+func ownCall(r *http.Request) bool {
+	return ownReview(r) || holdAgent(ruleAgentOf(r)) == OwnAgent
 }
 
 // ownIdentity is who magpie's own ask made for ctx's request is, and

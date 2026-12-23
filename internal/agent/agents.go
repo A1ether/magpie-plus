@@ -364,6 +364,16 @@ var others = []*Agent{
 	// packages/asset/mark.svg, its corners rounded as its dashboard draws it
 	// (Norcleeh on Discord).
 	{ID: "proval", Name: "Proval", Icon: "proval-color"},
+	// Delta (delta.dev) is the Zed team's agent app: threads of agent
+	// work over its own version control, run as a desktop app or in the
+	// browser. Its model calls name it as their User-Agent's first word,
+	// which reads "delta" and is its id, matched whole as a name, so no
+	// UA prefix a longer name ("deltachat") could begin is needed.
+	// Unknown, it was drawn as the cube under the name "Delta" (Chars
+	// Whitney on Discord). The icon is delta.dev's own favicon.svg, one
+	// tone, drawn as a mask in the text colour, as the site's dark-mode
+	// style draws it white.
+	{ID: "delta", Name: "Delta", Icon: "delta"},
 	// Magpie Memory reading conversations into memories: its requests are
 	// made as memdistill.Agent, by its token and never a User-Agent, and
 	// drawn with the brain the Library's Memory tab has (the owner, 11-12)
@@ -502,6 +512,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		copilotApp(home),
 		crush(home, cfg),
 		dsh(home),
+		dshDesktop(home),
 		dsbot(home),
 		reasonix(home),
 		commandCode(home),
@@ -1107,12 +1118,90 @@ func objectPairs(raw []byte) orderedJSON {
 //   - Feynman (feynman.go) runs its bundled Pi 1.7.0 on its own folder,
 //     with extensions of its own (Pi packages it installs) that magpie
 //     hasn't tried with Gemini's API, so it goes the way Pi's folder does.
+//
+// Google's Interactions API (catalog.Model.Interactions) is Pi's own
+// folder's alone, and its callers hand it a model with Interactions only
+// where that folder's every reader streams it (place.piInteractions).
+// Every other folder's model stays on what it had: OmO, Prime Agent, mu,
+// Feynman, StepCode and Aside run a Pi of their own that magpie hasn't
+// tried there.
 func piAsked(agentID string, m catalog.Model) catalog.Model {
 	if agentID == "stepcode" || agentID == "pi" || agentID == "mu" || agentID == "feynman" {
 		m.APIs = slices.DeleteFunc(slices.Clone(m.APIs), func(a string) bool { return a == string(provider.Gemini) })
 	}
+	if agentID != "pi" {
+		m.Interactions = false
+	}
 	return m
 }
+
+// piInteractionsSince is the first Pi whose pi-ai has google-interactions
+// (pi-ai 1.9.0's api/google-interactions.js; Pi 1.8.0 has no such api).
+const piInteractionsSince = "1.9.0"
+
+// piVersion is the version of the pi on PATH, "" when not known; a var so
+// tests can set it.
+var piVersion = func() string { return (&Agent{ID: "pi", Bin: "pi"}).InstalledVersion() }
+
+// piInteractions says magpie's models in agent id's Pi models.json at p
+// can be on google-interactions: Pi's own folder on this machine, the pi
+// on PATH of 1.9.0 or later (an unknown version isn't), and no Raft here.
+// Raft's daemon reads the same folder with its own pi-ai, 0.83.0 in
+// @botiverse/raft-daemon 1.0.17, which has no google-interactions and
+// throws "No API provider registered" on such a model, where on Chat it
+// worked; a folder whose Raft can't be looked for counts as Raft's. A
+// WSL distro's Pi isn't tried, so it stays on Chat.
+func (p place) piInteractions(id string) bool {
+	if id != "pi" || p.spell != nil || p.gen || p.cold {
+		return false
+	}
+	if _, err := os.Stat(sessions.SlockDir()); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	v := piVersion()
+	return v != "" && !Newer(piInteractionsSince, v)
+}
+
+// withoutInteractions is models with none on Google's Interactions API.
+func withoutInteractions(models []catalog.Model) []catalog.Model {
+	if !slices.ContainsFunc(models, func(m catalog.Model) bool { return m.Interactions }) {
+		return models
+	}
+	out := slices.Clone(models)
+	for i := range out {
+		out[i].Interactions = false
+	}
+	return out
+}
+
+// piInteractionsKeyed has Pi send the gateway key as an Authorization
+// header (the provider's authHeader) when block, magpie's provider in a Pi
+// models.json, has a model on google-interactions. pi-ai's
+// google-interactions sends only the headers it is handed and throws "No
+// credentials for provider" without an Authorization among them: unlike
+// Pi's other APIs it doesn't send the provider's apiKey itself. A model's
+// own headers aren't among them from pi-ai 1.10.0, the provider's
+// authHeader is from 1.9.0 (and is known to Raft's 0.83.0); Pi's Chat
+// models then send the same Authorization they send anyway.
+func piInteractionsKeyed(block map[string]any) {
+	ms, _ := block["models"].([]map[string]any)
+	if slices.ContainsFunc(ms, func(e map[string]any) bool { return e["api"] == piInteractionsAPI }) {
+		block["authHeader"] = true
+	}
+}
+
+// piAuthHeaderOff says the user turned magpie's provider's authHeader off
+// in the Pi models.json at path. That value is theirs and stays, and
+// without it google-interactions has no key, so no model goes there.
+func piAuthHeaderOff(path string) bool {
+	v, ok := edit.GetJSON(path, "providers."+magpieID+".authHeader")
+	return ok && strings.TrimSpace(v) == "false"
+}
+
+// piInteractionsAPI is pi-ai's name for Google's Interactions API, which
+// it sends to `${baseUrl}/interactions:createPerUserQuota`, the gateway's
+// /v1beta/interactions:createPerUserQuota.
+const piInteractionsAPI = "google-interactions"
 
 // piModelJSON is one of magpie's models as an entry of Pi's models.json.
 // native selects the model's preferred gateway API (its own api and
@@ -1177,6 +1266,12 @@ func piModelOn(m catalog.Model, gw string, native bool, on string) map[string]an
 			e["compat"] = map[string]any{"forceAdaptiveThinking": true}
 		}
 	case !native:
+	case m.Interactions:
+		// a model the gateway asks on Copilot's own Interactions API
+		// (wv4kvKSQAWfm4Nq on X): Pi's request is relayed there as Pi
+		// sent it, its thought signatures among it, where on Chat it
+		// was translated twice; set for Pi's own folder alone (piAsked)
+		e["api"], e["baseUrl"] = piInteractionsAPI, gw+"/v1beta"
 	case slices.Contains(m.APIs, string(provider.Gemini)):
 		// first, as a Gemini model a relay also serves on Messages is
 		// listed there too (provider.AgentGemini); Pi's own folder has
@@ -1207,10 +1302,12 @@ func piModelOn(m catalog.Model, gw string, native bool, on string) map[string]an
 		// on google-generative-ai Pi resolves a level through the map to
 		// one of Gemini's four (pi-ai's resolveGoogleThinkingLevel) and
 		// throws before sending on any other name, so a level the model
-		// calls something else (xhigh, max) is hidden there (#3282)
-		if e["api"] == "google-generative-ai" {
+		// calls something else (xhigh, max) is hidden there (#3282); on
+		// google-interactions, a Pi of 1.9.0 on, the same resolver takes
+		// xhigh too
+		if named := map[any][]string{"google-generative-ai": {"minimal", "low", "medium", "high"}, piInteractionsAPI: {"minimal", "low", "medium", "high", "xhigh"}}[e["api"]]; named != nil {
 			for l, v := range levels {
-				if s, ok := v.(string); ok && l != "off" && !slices.Contains([]string{"minimal", "low", "medium", "high"}, strings.ToLower(s)) {
+				if s, ok := v.(string); ok && l != "off" && !slices.Contains(named, strings.ToLower(s)) {
 					levels[l] = nil
 				}
 			}
@@ -1232,77 +1329,14 @@ func piModelOn(m catalog.Model, gw string, native bool, on string) map[string]an
 	if m.Price != nil {
 		e["cost"] = map[string]any{"input": m.Price.Input, "output": m.Price.Output, "cacheRead": m.Price.CacheRead, "cacheWrite": m.Price.CacheWrite}
 	}
-	// agy-cli keeps a live ACP/MCP turn: Pi's stateless warm replay can
-	// abandon it while its tools are running (#7164, iamhucong). The plugin's
-	// identity survives a renamed provider, and any such group member can
-	// receive the replay, whatever API Pi asks on. Nor is one warmed that a
-	// ChatGPT sign-in serves (piUncappedRoute).
-	if piStatefulRoute(m.ID) || piUncappedRoute(m.ID) {
-		return e
-	}
-	if c := piPromptCache(api, m.ID); c != nil {
-		e["promptCache"] = c
-	} else if native && (api == nil || api == "openai-completions") {
-		// a routing group has no api of its own (a Messages-only group stays
-		// on Chat, provider.GroupAPI), and went out with no promptCache, which
-		// stops Pi's cacheWarming with "cache lifetime unavailable" (#5037)
-		// — while whatever Claude member it picks has the gateway's own
-		// translation marking the request ephemeral for five minutes
-		// (addedMark). That short lifetime the group declares; long stays
-		// out, the gateway marks an hour only where a session's turns are
-		// often far apart, so it isn't always true.
-		if provider.GroupHasNative(m.ID, provider.Anthropic) {
-			e["promptCache"] = map[string]any{"short": 300}
+	// a client that isn't Pi (OpenPencil, PI-Desktop) warms nothing
+	if native {
+		on, _ := api.(string)
+		if c := piPromptCache(m.ID, on); c != nil {
+			e["promptCache"] = c
 		}
 	}
 	return e
-}
-
-// piStatefulRoute is a model, or a group with a member, served by agy-cli,
-// whose turns hold a live session that a warm replay can abandon.
-func piStatefulRoute(id string) bool {
-	if provider.IsGroupRef(id) {
-		return provider.GroupHasPlugin(id, agyCLI)
-	}
-	p, _, ok := provider.Resolve(id)
-	return ok && p.PluginProvider() == agyCLI
-}
-
-// piUncappedRoute is a model, or a group with a member, of a ChatGPT
-// sign-in (provider.DropsOutputCap). Pi's warm replay repeats the last
-// request asked for one token, 270 s into a request that runs long and
-// every 270 s after it while the cache is worth keeping (pi-ai's
-// cache-warming.js). That backend refuses max_output_tokens and the
-// gateway sends the request without it (codexBody), so each replay ran a
-// whole turn again on the subscription, thinking and all, beside the one
-// still streaming: a second reply in the session at 12:19:24 to the one
-// asked at 12:14:54 (我只会玩单机 on Discord, pi on codex/gpt-6.2-astra).
-func piUncappedRoute(id string) bool {
-	if provider.IsGroupRef(id) {
-		return provider.GroupDropsOutputCap(id)
-	}
-	p, _, ok := provider.Resolve(id)
-	return ok && p.DropsOutputCap()
-}
-
-// piPromptCache is how long, in seconds, the vendor keeps a model's prompt
-// cache for each of Pi's retention tiers, at the short end of what it
-// publishes; nil where magpie doesn't relay Pi's request as it is, or the
-// vendor's lifetime isn't known. Claude on Anthropic's Messages API keeps
-// one 5 minutes, or an hour asked with a 1h cache_control (Pi's long); GPT
-// on OpenAI's Responses API keeps one in memory 5 to 10 minutes, and only
-// some models offer the 24h retention, so long is left out. A Claude
-// subscription runs through Claude Code, which caches on its own: no api is
-// set for it, and none is declared.
-func piPromptCache(api any, id string) map[string]any {
-	name := strings.ToLower(id[strings.LastIndex(id, "/")+1:])
-	switch {
-	case api == "anthropic-messages" && strings.HasPrefix(name, "claude"):
-		return map[string]any{"short": 300, "long": 3600}
-	case api == "openai-responses" && strings.HasPrefix(name, "gpt"):
-		return map[string]any{"short": 300}
-	}
-	return nil
 }
 
 // openCodeVariants are the reasoning levels OpenCode offers for a model of
@@ -1930,15 +1964,22 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 	pair := pairSet(set, "defaultProvider", "defaultModel")
 	// the model a new session starts on, as the model field shows it
 	startup := func() string { return piStartup(path, pairGet(get, "defaultProvider", "defaultModel")()) }
+	// whether a model may go on google-interactions here (piInteractions),
+	// and the user hasn't turned the key's header off (piAuthHeaderOff)
+	ix := func() bool { return at.piInteractions(id) && !piAuthHeaderOff(modelsPath) }
 	block := piBlockKept(modelsPath, func() any {
-		b := magpieProviderJSONAt("pi", id, at.gw()).(map[string]any)
+		models := magpieModels(id)
+		if !ix() {
+			models = withoutInteractions(models)
+		}
+		on := ""
 		if id == "pi" {
 			// the protocol picked in its row (pi_protocol.go)
-			if on := piProtocol(at); on != "" {
-				b = piProviderOn(id, magpieModels(id), at.gw(), on)
-			}
+			on = piProtocol(at)
 		}
+		b := piProviderOn(id, models, at.gw(), on)
 		b["apiKey"] = key()
+		piInteractionsKeyed(b)
 		return b
 	})
 	// Pi's own: magpie's decision and image models, for codemode
@@ -2094,7 +2135,7 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 				Key: "effort", Label: "thinking",
 				Get: func() string {
 					v, _ := get("defaultThinkingLevel")
-					if offered := piOffered(id, startup()); v != "" && offered != nil {
+					if offered := piOfferedIx(id, startup(), ix()); v != "" && offered != nil {
 						return piClamp(v, offered)
 					}
 					return v
@@ -2110,7 +2151,7 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 					return set(edit.KV{Path: "defaultThinkingLevel", Value: v})
 				},
 				Options: func(cur map[string]string) []Option {
-					if offered := piOffered(id, cur["model"]); offered != nil {
+					if offered := piOfferedIx(id, cur["model"], ix()); offered != nil {
 						return static(offered...)
 					}
 					return static(piLevels...)
@@ -2357,6 +2398,7 @@ func copilot(home, cfg string) *Agent {
 		sharedApp: func() bool {
 			return copilotJBInstalled(home) || vscode(home, cfg).detected() || vscodeInsidersAgent(home, cfg).detected()
 		},
+		sharedApps: []string{copilotJBID, vscodeStable.id, vscodeInsiders.id},
 		// VS Code 1.143 ships a copilot launcher of its own in
 		// bin\copilot-shim in its install folder, which is on the user's
 		// PATH, and running it only asks for the CLI to be installed
